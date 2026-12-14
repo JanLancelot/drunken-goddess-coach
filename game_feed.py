@@ -53,15 +53,15 @@ class Match:
          self.rule_type, self.state_type, self.hand_type, self.selection_type,
          self.soul_type) = (self.ptr(base + ref) for ref in classes)
         self.hand_widgets = []
-        self.soul = None
-        self.next_hand_search = 0
+        self.soul = 0
+        self.next_hand_search = 0.0
         self.offer = None
         self.proposal = None
         self.choice_phase = None
-        self.next_search = 0
+        self.next_search = 0.0
         self.previous = None
         self.pending_flip = False
-        self.main = self.progress = None
+        self.main = self.progress = 0
         self.locate()
 
     def close(self):
@@ -151,7 +151,7 @@ class Match:
 
     def find_choices(self):
         classes = {}
-        found = {0x4e0: [], 0x4d8: []}
+        found: dict[int, list] = {0x4e0: [], 0x4d8: []}
         for obj, kind in self.objects():
             try:
                 if kind not in classes:
@@ -192,7 +192,7 @@ class Match:
             require(turn == self.integer(self.main + 0x37c) and rule == self.ptr(obj + 0x4d0))
             return RuleChoice(key, cost if 0 <= cost <= 1_000_000 else None,
                               coins if 0 <= coins <= 1_000_000_000 else None,
-                              you, femme, cards, turn, blocked)
+                              you, femme, cards, turn, blocked, self.active_rules())
         except (win32api.error, Waiting):
             self.proposal = None
             return None
@@ -224,10 +224,28 @@ class Match:
         except (win32api.error, Waiting):
             return ()
 
-    def meter(self, offset):
+    def public_meter(self, offset):
         status = self.ptr(self.ptr(self.main + offset) + 0x340)
         current, maximum = self.integer(status + 0x124), self.integer(status + 0x12c)
-        require(0 <= current < maximum <= 100000, 'Round ending')
+        require(0 <= current <= 200000 and 0 < maximum <= 100000)
+        return current, maximum
+
+    def end_meters(self):
+        # The shelf may already have disappeared. Inspect only the same
+        # public status meters, while attached to the same live match.
+        try:
+            if self.previous and self.previous.placed and self.live(self.main, self.main_type):
+                turn = self.integer(self.main + 0x37c)
+                you, femme = self.public_meter(0xb0), self.public_meter(0xb8)
+                if turn == self.previous.turn == self.integer(self.main + 0x37c):
+                    return turn, you, femme
+        except (Waiting, win32api.error):
+            pass
+        return None
+
+    def meter(self, offset):
+        current, maximum = self.public_meter(offset)
+        require(current < maximum, 'Round ending')
         return current, maximum
 
     def ranks(self):
@@ -415,7 +433,7 @@ class Match:
         require(sum(opened) < 3 or (previous and previous.placed and
                 (max(boosts) > 1 or self.pending_flip or previous.possible or
                  any(k == 8 for k,_ in previous.cards))), 'Waiting for the next decision')
-        known = []
+        known: list[int | None] = []
         for obj, public in zip(ordered, opened):
             if public != 1:
                 known.append(None)

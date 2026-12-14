@@ -1,17 +1,20 @@
 """Live public-information advisor for Drunken Goddess Reflux, Windows."""
 import ctypes
+import os
+from pathlib import Path
+from functools import partial
+from planning import analyze
+from session import Session
+from dataclasses import replace
+from evidence import Evidence, Effect
 import sys
 import time
-import tkinter as tk
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-import win32api
-import win32gui
-from card_power import OVERKILL_MARGIN, cool_effect, effect, threshold
-from forecast import DEPTH, DiscardChoice, advise_discard
-from game_feed import Match, Waiting
-from strategy import NAMES, SLOTS, RuleChoice, advise, advise_rule, evaluate_offer, level, ranges
+from card_power import OVERKILL_MARGIN, cool_effect, effect, threshold, restricted
+from forecast import DiscardChoice, advise_discard, best_discard_win, passive
+from strategy import NAMES, SLOTS, RuleChoice, advise, advise_rule, best_win, evaluate_offer, level, ranges
 
 DARK, PANEL, TEXT = '#191522', '#292335', '#fff5e7'
 MINT, GOLD, DIM = '#80e6c3', '#ffb480', '#c5bbd0'
@@ -97,7 +100,9 @@ def odds(label, win, overkill, bust):
 
 
 def turn_odds(label, plan):
-    if plan.sampled:
+    if plan.forced:
+        label += ' · Forced win'
+    elif plan.sampled:
         label += ' est.'
     return odds(label, plan.win, plan.overkill, plan.bust)
 
@@ -123,27 +128,47 @@ def setup_preview(plan):
     return text
 
 
-def tradeoff(play, safer):
+def forecast_trade(turns, win_loss, overkill_gain):
+    if win_loss <= 1e-8 or overkill_gain <= 1e-8:
+        return ''
+    def points(delta):
+        return '<0.1' if delta < .001 else f'{100*delta:.1f}'
+    return (f'{turns}-turn est. · Overkill +{points(overkill_gain)} pts'
+            f' · Win −{points(win_loss)} pts')
+
+
+def tradeoff(play, safer, turns):
     if not safer or play.bust <= safer.bust + 1e-8:
         return ''
     # Name the largest improvement. Forecast probabilities include this turn.
     metrics = [('Win now', play.win, safer.win),
                ('Overkill now', play.overkill, safer.overkill),
-               (f'{DEPTH+1}-turn win est.', play.future_win, safer.future_win),
-               (f'{DEPTH+1}-turn overkill est.', play.future_overkill, safer.future_overkill)]
+               (f'{turns}-turn win est.', play.future_win, safer.future_win),
+               (f'{turns}-turn overkill est.', play.future_overkill, safer.future_overkill)]
     label, high, low = max(metrics, key=lambda item: item[1]-item[2])
     if high <= low or percent(low) == percent(high):
         return ''
     return f'Bold play   ·   {label} {percent(low)} → {percent(high)}'
 
 
-def forecast_label(turns, rules):
-    active = [RULES[k] for k in rules if k in (9,13,14,17)]
+def forecast_label(turns, b):
+    if b.evidence.changes(b.rules):
+        return f'{turns}-turn est. with observed rule changes'
+    rules = b.rules
+    active = [RULES[k] for k in rules if k in (1,2,8,9,11,13,14,17)]
     label = f'{turns}-turn est.'
     if not active:
         return label
-    condition = f'{active[0]} stays' if len(active) == 1 else 'scoring rules stay'
+    condition = f'{active[0]} stays' if len(active) == 1 else 'current rules stay'
     return f'{label} if {condition}\n'
+
+
+def prediction(b, plan, action):
+    first = plan.first if b.placed else None
+    return dict(action=action, card=first.card if first else None, slot=first.slot if first else None,
+                aim=plan.aim if first and first.card == 8 else None,
+                win=plan.future_win, overkill=plan.future_overkill, bust=plan.future_bust,
+                forced=plan.forced, needs_stack=plan.needs_stack, now=plan.bust, turn=b.turn, span=b.evidence.depth+1)
 
 
 def describe_discard(b):
@@ -156,6 +181,7 @@ def describe_discard(b):
         return dict(data, move='Check discard choices',
                     note='Too few visible cards to recommend the full selection.')
     best = options[0]
+    reference = best_discard_win(options)
     wrong = Counter(b.selected)-Counter(best.drop)
     missing = Counter(best.drop)-Counter(b.selected)
     if b.selected_blocked:
@@ -181,34 +207,77 @@ def describe_discard(b):
     else:
         reason = 'This hand scores highest for survival, finishing chances and future options.'
     return dict(data, move=move, glasses='Discard set    '+card_names(best.drop),
+                _forecast=dict(action=move, turn=b.turn, span=b.evidence.depth, win=best.wins,
+                               overkill=best.overkills, bust=best.busts, drop=best.drop),
                 note=note, target=target(b),
-                odds=odds(forecast_label(DEPTH, b.rules), best.wins, best.overkills, best.busts),
+                tradeoff=forecast_trade(b.evidence.depth, reference.wins - best.wins,
+                                        best.overkills - reference.overkills),
+                odds=odds(forecast_label(b.evidence.depth, b), best.wins, best.overkills, best.busts)
+                     + f'   Unresolved {percent(max(0, 1-best.wins-best.busts))}',
                 extra=reason)
 
 
-def outlook(plan, rules=()):
+def outlook(plan, b):
     if plan.win + plan.bust >= 1-1e-8:
         return ''
-    label = forecast_label(DEPTH+1, rules)
-    if plan.future_win + plan.future_bust < .005:
-        return (f'{label.rstrip()}\nGap to limit    You   {plan.future_room:.1f}    Femme   {plan.future_need:.1f}')
-    return odds(label, plan.future_win, plan.future_overkill, plan.future_bust)
+    label = forecast_label(b.evidence.depth+1, b)
+    remaining = max(0, 1-plan.future_win-plan.future_bust)
+    text = odds(label, plan.future_win, plan.future_overkill, plan.future_bust)
+    if remaining > 1e-8:
+        text += f'\nUnresolved {percent(remaining)} · Gap    You   {plan.future_room/remaining:.1f}    Femme   {plan.future_need/remaining:.1f}'
+    return text
 
 
 def describe(b):
+    if not isinstance(b, RuleChoice) and b.evidence is None:
+        effects = tuple(Effect(k, None, None) for k,_ in b.cards if passive(k))
+        b = replace(b, evidence=Evidence.for_position(b, effects))
+    data = describe_position(b)
+    if isinstance(b, RuleChoice):
+        data['confidence'] = 'Low confidence · next proposal unknown'
+        if b.evidence and b.evidence.proposals:
+            total = sum(n for _,n in b.evidence.proposals)
+            rule, count = b.evidence.proposals[0]
+            name = RULES[rule] if 0 < rule < len(RULES) else 'Special'
+            data['confidence'] = f'Low confidence · {name} in {count} of {total} observed changes.'
+    elif data.get('outlook') or isinstance(b, DiscardChoice) or not b.placed:
+        data['confidence'] = 'Low confidence · future rule timing unknown. Recheck after changes.'
+    else:
+        data['confidence'] = ('High confidence · forced this turn' if data.get('_forecast', {}).get('forced')
+                              else 'Moderate confidence · this turn only')
+    if not isinstance(b, RuleChoice) and any(e.expires is None for e in b.evidence.effects):
+        data['confidence'] = 'Low confidence · passive duration unknown. Liver and Bad Buzz can change survival or Kiss. Showing the riskier case.'
+    if b.evidence and b.evidence.changes(b.rules):
+        data['confidence'] += ' Includes observed rule changes.'
+    if data.get('_forecast', {}).get('needs_stack'):
+        data['confidence'] = 'Low confidence · requires repeated Blessing on the same glass.'
+    if restricted(b.rules,b.cards):
+        data['confidence'] += ' Trick cost or permitted card unconfirmed. Tricks excluded.'
+    if b.evidence and b.evidence.effects and any(e.acquired is not None for e in b.evidence.effects):
+        data['confidence'] += ' Passive duration estimated at two deals.'
+    if b.evidence and any(rules == b.rules for rules, *_ in b.evidence.shelves):
+        data['confidence'] += ' Includes observed bottle frequencies.'
+    elif any(k in b.rules for k in (3,4,5,11)):
+        data['confidence'] += ' Special substitutions uncertain.'
+    return data
+
+
+def describe_position(b):
     if isinstance(b, DiscardChoice):
         return describe_discard(b)
     if isinstance(b, RuleChoice):
         name = RULES[b.rule] if 0 < b.rule < len(RULES) else 'Special rule'
         move, reason = advise_rule(b)
+        active = ' + '.join(RULES[k] for k in b.rules if 0 < k < len(RULES)) or 'Normal'
         price = 'unknown' if b.change_cost is None else f'{b.change_cost} coins'
         wallet = f'    ·    Balance {b.coins}' if b.coins is not None else ''
         return {
-            'phase': f'TURN {b.turn}   /   RULE CHOICE',
+            'phase': f'TURN {b.turn}   /   RULE CHOICE   ·   Active {active}',
             'meters': f'You   {b.you[0]} / {b.you[1]}       Femme   {b.femme[0]} / {b.femme[1]}',
             'cards': format_cards(b),
             'move': move,
             'price': 'Change  ·  ' + price + wallet,
+            '_forecast': dict(action=move, turn=b.turn),
             'note': reason,
             'glasses': f'Proposed rule    {name}',
             'extra': 'Change rerolls the rule. Check the new proposal before accepting.',
@@ -253,25 +322,33 @@ def describe(b):
             limits.append('default weights')
         if limits:
             next_step += '  Partial model • ' + ', '.join(limits)
+        selected, other = (roll, keep) if decision.change else (keep, roll)
+        exchange = ''
+        if roll and (decision.change or b.change_cost == 0):
+            exchange = forecast_trade(b.evidence.depth+1, other.future_win - selected.future_win,
+                                      selected.future_overkill - other.future_overkill)
         return dict(data,
             move='Change' if decision.change else 'Lock In',
+            _forecast=prediction(b, selected, 'Change' if decision.change else 'Lock In'),
             price='Change costs ' + price + wallet if b.change_cost else 'Change  ·  ' + price + wallet,
             note=decision.reason,
-            setup=setup_preview(roll if decision.change else keep),
+            setup=setup_preview(selected),
             glasses='Bottles    ' + '   /   '.join(map(str, b.pool)),
             odds=turn_odds('Keep', keep),
-            roll=odds('Roll est.', roll.win, roll.overkill, roll.bust),
-            tradeoff=tradeoff(roll, keep) if decision.change else '',
-            outlook=outlook(roll if decision.change else keep, b.rules),
-            avg=f'Avg. gain (you / Femme)\nKeep   {keep.own:+.1f} / {keep.foe:+.1f}      Roll   {roll.own:+.1f} / {roll.foe:+.1f}',
+            roll=odds('Roll est.', roll.win, roll.overkill, roll.bust) if roll else 'Roll unknown',
+            tradeoff=exchange or (tradeoff(roll, keep, b.evidence.depth+1) if decision.change else ''),
+            outlook=outlook(selected, b),
+            avg=f'Avg. gain (you / Femme)\nKeep   {keep.own:+.1f} / {keep.foe:+.1f}      Roll   {roll.own:+.1f} / {roll.foe:+.1f}' if roll else '',
             extra=next_step)
 
     plans = advise(b)
     best = plans[0]
+    reference = best_win(plans)
+    exchange = forecast_trade(b.evidence.depth+1, reference.future_win - best.future_win,
+                              best.future_overkill - reference.future_overkill)
     groups = ranges(b)
     title, note = best.move, best.note
-    if any(title.count('Bless '+slot) > 1 or
-           (b.boosts[i] > 1 and 'Bless '+slot in title) for i,slot in enumerate(SLOTS)):
+    if best.needs_stack:
         note = 'Check that the game lets you bless the same glass again. ' + note
     unlocked = dict(b.cards).get(3, 0)
     cool = level(3, unlocked, b.you, b.rules)
@@ -282,7 +359,8 @@ def describe(b):
             plain = next(p for p in plans if p.move == title.removeprefix('Cool Off → '))
             if plain.bust > best.bust:
                 note = f'Bust risk drops from {percent(plain.bust)} to {percent(best.bust)}.'
-        note = f'Cool Off puts you at {y-relief}/{cap-loss} before the shot. ' + note
+        cooled, new_cap = best.cooled
+        note = f'Cool Off puts you at {cooled}/{new_cap} before the shot. ' + note
     saving = title.startswith('Drink ') and cool and best.bust == 0 and best.win < 1 and 17 not in b.rules
     if title.startswith('Drink '):
         idx = SLOTS.index(title[6:])
@@ -338,11 +416,12 @@ def describe(b):
         comparison = turn_odds('Safer   '+safer.move+'\n', safer)
         extra = comparison + ('\n'+extra if limits or best.overflow > .01 else '')
     return {
-        **data, 'glasses':glasses, 'move':title, 'note':note,
-        'tradeoff':tradeoff(best, safer),
+        **data, '_forecast': prediction(b, best, title),
+        'glasses':glasses, 'move':title, 'note':note,
+        'tradeoff':'\n'.join(filter(None, (tradeoff(best, safer, b.evidence.depth+1), exchange))),
         'setup':setup_preview(best),
         'odds':turn_odds('Turn', best),
-        'outlook':outlook(best, b.rules),
+        'outlook':outlook(best, b),
         'avg':f'Avg change    You {best.own:+.1f}     Femme {best.foe:+.1f}',
         'extra':extra,
         'pool':('Original bottles   ' if b.possible else 'Pool   ')
@@ -356,8 +435,9 @@ class Coach:
         self.match = self.pending = self.current = None
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.calculation = None
+        self.session = Session(Path(os.environ.get('LOCALAPPDATA', Path.home()))/'ShotCoach'/'history.json')
         self.last_front = None
-        self.attempt = 0
+        self.attempt = 0.0
         self.compact = False
         root.title('Shot Coach')
         root.overrideredirect(True)
@@ -369,7 +449,7 @@ class Coach:
         root.geometry(f'+{int(screen*.018)}+{int(root.winfo_screenheight()*.30)}')
         self.top = tk.Frame(root, bg=PANEL)
         self.top.pack(fill='x')
-        self.labels = {}
+        self.labels: dict[str, tk.Label] = {}
         def label(key,size,color=TEXT,bold=False,top=False):
             widget=tk.Label(self.top if top else root, bg=PANEL if top else DARK, fg=color,
                             font=('Segoe UI',-round(size*self.unit),'bold' if bold else 'normal'),
@@ -382,7 +462,10 @@ class Coach:
         logo.configure(text='●   SHOT COACH',cursor='fleur')
         close=label('close',18,DIM,True,True)
         close.configure(text='×',cursor='hand2')
-        close.bind('<Button-1>',lambda _:root.destroy())
+        close.bind('<Button-1>',lambda _:self.close())
+        history = label('history',13,GOLD,True,True)
+        history.configure(text='History',cursor='hand2')
+        history.bind('<Button-1>',self.history)
         self.switch=label('switch',14,DIM,True,True)
         self.switch.configure(text='Fold',cursor='hand2')
         self.switch.bind('<Button-1>',self.toggle)
@@ -392,11 +475,84 @@ class Coach:
         for k,sz,c,bold in [('phase',12,GOLD,1),('meters',16,TEXT,1),('cards',14,DIM,0),
                             ('move',23,MINT,1),('price',15,TEXT,1),('note',15,TEXT,0),('glasses',16,TEXT,1),
                             ('pool',13,DIM,0),('setup',14,MINT,1),('tradeoff',14,GOLD,1),('target',15,MINT,1),('odds',14,GOLD,1),('roll',14,GOLD,1),
-                            ('outlook',14,MINT,1),('avg',13,DIM,0),('power',13,GOLD,0),('extra',13,DIM,0)]:
+                            ('outlook',14,MINT,1),('confidence',13,DIM,0),('avg',13,DIM,0),('power',13,GOLD,0),('extra',13,DIM,0)]:
             label(k,sz,c,bold)
-        self.body=list(self.labels)[3:]
+        self.body=list(self.labels)[4:]
         self.message('Connecting…')
         root.after(80,self.tick)
+
+    def history(self, _):
+        view = tk.Toplevel(self.root)
+        view.title('Offline history')
+        view.attributes('-topmost', True)
+        summary = tk.Label(view, justify='left')
+        summary.pack(padx=12,pady=10)
+        rows = tk.Listbox(view, width=80, height=12, exportselection=False)
+        rows.pack(fill='both',expand=True)
+        names = {-3:'Water',9:'Hellspirytus',None:'unknown'}
+
+        def refresh():
+            stats = self.session.stats()
+            summary.configure(text=(
+                '{wins} wins including {overkills} overkills · {losses} losses\n'
+                'Followed {followed}/{matched} comparable actions\n'
+                'Followed forecasts with verified results ({forecasts})\n'
+                'Wins in span · expected {forecast_wins:.1f} · observed {within_span}\n'
+                'Select a flip to correct its target.').format(**stats) + '\n' + self.session.error)
+            rows.delete(0,'end')
+            for flip in self.session.flips:
+                target = flip.get('corrected', flip['inferred'])
+                source = 'corrected' if 'corrected' in flip else 'inferred'
+                speed = flip['speed']
+                n, p = self.session.estimate(speed,target) if target else (0,.5)
+                rate = f' · {p:.1%} ({n} attempts)' if target else ''
+                rows.insert('end', f"{speed}% · got {names[flip['drink']]} · {source} aim {names[target]}{rate}")
+            rows.yview_moveto(1)
+
+        def correct(target):
+            if rows.curselection():
+                self.session.correct(rows.curselection()[0], target)
+                refresh()
+
+        def reset():
+            if messagebox.askyesno('Reset history', 'Erase all local matches and learned estimates?', parent=view):
+                self.session.reset()
+                refresh()
+
+        for target,name in names.items():
+            tk.Button(view,text=name,command=partial(correct,target)).pack(side='left')
+        tk.Button(view,text='Reset history',command=reset).pack(side='right')
+        refresh()
+
+    def close(self):
+        self.session.invalidate()
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.session.close()
+        if self.match:
+            self.match.close()
+        self.root.destroy()
+
+    def update_decision(self, now, board):
+        decision = self.session.observe(now, board)
+        if decision is not self.pending:
+            if self.calculation:
+                self.calculation.cancel()
+            self.pending = decision
+            self.deadline = now + 3
+            self.preliminary = True
+            self.calculation = self.executor.submit(analyze, decision, describe, .30, True)
+            self.message('Planning…')
+        elif self.calculation and self.calculation.done():
+            result = self.calculation.result()
+            self.calculation = None
+            if self.session.publish(decision, result):
+                self.show(result)
+                self.current = board
+            if self.preliminary:
+                self.preliminary = False
+                remaining = self.deadline - time.monotonic()
+                if remaining > 0:
+                    self.calculation = self.executor.submit(analyze, decision, describe, remaining)
 
     def start_drag(self,e):
         self.offset=e.x_root-self.root.winfo_x(),e.y_root-self.root.winfo_y()
@@ -413,12 +569,14 @@ class Coach:
         for key in self.body:
             self.labels[key].pack_forget()
         for key in self.body:
-            if self.compact and key not in ('move','price','glasses','setup','tradeoff','target','odds','roll','outlook'):
+            if self.compact and key not in ('move','price','glasses','setup','tradeoff','target','odds','roll','outlook','confidence'):
                 continue
             if self.labels[key].cget('text'):
                 self.labels[key].pack(fill='x',padx=13,pady=(9 if key in ('move','phase','glasses','odds') else 2,3))
         self.root.update_idletasks()
         h=self.root.winfo_reqheight()+8
+        if self.root.winfo_y()+h > self.root.winfo_screenheight():
+            self.root.geometry(f'+{max(0,self.root.winfo_x())}+{max(0,self.root.winfo_screenheight()-h)}')
         self.root.geometry(f'{self.width}x{h}')
 
     def show(self,data):
@@ -450,22 +608,17 @@ class Coach:
                 else:
                     self.root.attributes('-alpha', 0.0)
                 self.last_front = active
-            b=self.match.poll()
-            if b!=self.pending:
-                if self.calculation:
-                    self.calculation.cancel()
-                self.pending=b
-                self.calculation=self.executor.submit(describe,b)
-                self.message('Planning…')
-            elif b!=self.current and self.calculation.done():
-                # The worker only sees an immutable public board. A new poll
-                # must still agree before displaying a completed calculation.
-                self.show(self.calculation.result())
-                self.current=b
+            self.update_decision(now, self.match.poll())
         except Waiting as err:
             self.pending=None
+            self.session.invalidate()
             self.message(str(err))
+            if self.match and str(err) not in ('Match changed','Game closed'):
+                meters = self.match.end_meters()
+                if meters:
+                    self.session.meters(now, *meters)
             if self.match and str(err) in ('Match changed','Game closed'):
+                self.session.disconnect()
                 self.match.close()
                 self.match=None
                 self.last_front=None
@@ -474,6 +627,7 @@ class Coach:
             self.pending=None
             self.message('Reconnecting to game…')
             if self.match:
+                self.session.disconnect()
                 self.match.close()
                 self.match=None
                 self.last_front=None
@@ -481,10 +635,16 @@ class Coach:
         except ValueError as err:
             self.message(str(err))
         finally:
-            self.root.after(300,self.tick)
+            self.root.after(60 if self.match else 300,self.tick)
 
 
 if __name__=='__main__':
+    import tkinter as tk
+    from tkinter import messagebox
+    import win32api
+    import win32gui
+    from game_feed import Match, Waiting
+
     kernel=ctypes.windll.kernel32
     kernel.CreateMutexW.restype=ctypes.c_void_p
     mutex=kernel.CreateMutexW(None,False,'Local\\DrunkenGoddessShotCoach')

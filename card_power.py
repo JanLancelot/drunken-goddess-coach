@@ -15,6 +15,12 @@ COIN_SPEED = (0, 100, 50, 25, 10)
 RESET_CHECK = (0, 0, .25, .50, 1)
 
 
+def restricted(rules, cards):
+    # A visible trick has no verified price under Trick Tax. With Limit
+    # and multiple unsealed types the permitted type is ambiguous.
+    return 19 in rules or (12 in rules and len({k for k,_ in cards if k in NAMES}) != 1)
+
+
 def threshold(key, target, cap, rules=()):
     base = cap-5+target if key == 9 else THRESHOLDS[key]+12*(target-1)
     return base + (20 if 9 in rules else 0)
