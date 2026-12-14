@@ -152,7 +152,7 @@ def tradeoff(play, safer, turns):
 
 
 def forecast_label(turns, b):
-    if b.evidence.transitions:
+    if b.evidence.changes(b.rules):
         return f'{turns}-turn est. with observed rule changes'
     rules = b.rules
     active = [RULES[k] for k in rules if k in (1,2,8,9,11,13,14,17)]
@@ -164,9 +164,11 @@ def forecast_label(turns, b):
 
 
 def prediction(b, plan, action):
-    return dict(action=action, aim=plan.aim if action.startswith('Heaven or Hell') else None,
+    first = plan.first if b.placed else None
+    return dict(action=action, card=first.card if first else None, slot=first.slot if first else None,
+                aim=plan.aim if first and first.card == 8 else None,
                 win=plan.future_win, overkill=plan.future_overkill, bust=plan.future_bust,
-                forced=plan.forced, now=plan.bust, turn=b.turn, span=b.evidence.depth+1)
+                forced=plan.forced, needs_stack=plan.needs_stack, now=plan.bust, turn=b.turn, span=b.evidence.depth+1)
 
 
 def describe_discard(b):
@@ -233,20 +235,27 @@ def describe(b):
     data = describe_position(b)
     if isinstance(b, RuleChoice):
         data['confidence'] = 'Low confidence · next proposal unknown'
+        if b.evidence and b.evidence.proposals:
+            total = sum(n for _,n in b.evidence.proposals)
+            rule, count = b.evidence.proposals[0]
+            name = RULES[rule] if 0 < rule < len(RULES) else 'Special'
+            data['confidence'] = f'Low confidence · {name} in {count} of {total} observed changes.'
     elif data.get('outlook') or isinstance(b, DiscardChoice) or not b.placed:
         data['confidence'] = 'Low confidence · future rule timing unknown. Recheck after changes.'
     else:
         data['confidence'] = ('High confidence · forced this turn' if data.get('_forecast', {}).get('forced')
                               else 'Moderate confidence · this turn only')
     if not isinstance(b, RuleChoice) and any(e.expires is None for e in b.evidence.effects):
-        data['confidence'] = 'Low confidence · passive duration unknown. Assume no Liver protection and full Bad Buzz.'
-    if b.evidence and b.evidence.transitions:
+        data['confidence'] = 'Low confidence · passive duration unknown. Liver and Bad Buzz can change survival or Kiss. Showing the riskier case.'
+    if b.evidence and b.evidence.changes(b.rules):
         data['confidence'] += ' Includes observed rule changes.'
+    if data.get('_forecast', {}).get('needs_stack'):
+        data['confidence'] = 'Low confidence · requires repeated Blessing on the same glass.'
     if restricted(b.rules,b.cards):
         data['confidence'] += ' Trick cost or permitted card unconfirmed. Tricks excluded.'
     if b.evidence and b.evidence.effects and any(e.acquired is not None for e in b.evidence.effects):
         data['confidence'] += ' Passive duration estimated at two deals.'
-    if b.evidence and b.evidence.shelves:
+    if b.evidence and any(rules == b.rules for rules, *_ in b.evidence.shelves):
         data['confidence'] += ' Includes observed bottle frequencies.'
     elif any(k in b.rules for k in (3,4,5,11)):
         data['confidence'] += ' Special substitutions uncertain.'
@@ -339,8 +348,7 @@ def describe_position(b):
                               best.future_overkill - reference.future_overkill)
     groups = ranges(b)
     title, note = best.move, best.note
-    if any(title.count('Bless '+slot) > 1 or
-           (b.boosts[i] > 1 and 'Bless '+slot in title) for i,slot in enumerate(SLOTS)):
+    if best.needs_stack:
         note = 'Check that the game lets you bless the same glass again. ' + note
     unlocked = dict(b.cards).get(3, 0)
     cool = level(3, unlocked, b.you, b.rules)
@@ -351,12 +359,8 @@ def describe_position(b):
             plain = next(p for p in plans if p.move == title.removeprefix('Cool Off → '))
             if plain.bust > best.bust:
                 note = f'Bust risk drops from {percent(plain.bust)} to {percent(best.bust)}.'
-        for _ in range(title.count('Cool Off')-1):
-            lv = level(3, unlocked, (y-relief,cap-loss), b.rules)
-            drop, shrink = cool_effect(y-relief, lv)
-            relief += drop
-            loss += shrink
-        note = f'Cool Off puts you at {y-relief}/{cap-loss} before the shot. ' + note
+        cooled, new_cap = best.cooled
+        note = f'Cool Off puts you at {cooled}/{new_cap} before the shot. ' + note
     saving = title.startswith('Drink ') and cool and best.bust == 0 and best.win < 1 and 17 not in b.rules
     if title.startswith('Drink '):
         idx = SLOTS.index(title[6:])

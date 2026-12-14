@@ -224,3 +224,77 @@ class TestReplay(unittest.TestCase):
             panel = describe(replace(b,rules=rules))
             self.assertNotIn('Forced win', panel['odds'])
             self.assertIn('unconfirmed', panel['confidence'])
+
+    def test_a_liver_of_unknown_age_can_reduce_kiss_transfer(self):
+        b = Board((18,20), (11,20), (5,5,5), cards=((104,1),(9,1)))
+        panel = describe(b)
+        self.assertNotIn('Forced win', panel['odds'])
+
+    def test_mismatched_flip_slot_is_not_following_a_recommendation(self):
+        from session import Session
+        b = Board((12,15), (14,18), (5,5,5), cards=((8,1),))
+        with Session() as s:
+            job = s.observe(1,b)
+            s.publish(job,describe(job.board))
+            s.observe(2,replace(b,cards=(),known=(None,None,-3)))
+            self.assertEqual(s.stats()['followed'],0)
+
+    def test_unseen_hellspirytus_cannot_prove_a_winning_reroll(self):
+        b = Board((14,20),(19,20),(1,1,9),rules=(4,),placed=False,coins=20,change_cost=20)
+        data = describe(b)
+        self.assertEqual(data['move'],'Lock In')
+        self.assertNotIn('secure the win',data['note'])
+
+    def test_rule_change_without_danger_preserves_reserve(self):
+        b = RuleChoice(14,20,20,(0,100),(29,30),(),2)
+        self.assertEqual(describe(b)['move'],'Accept')
+
+    def test_unverified_stack_is_conditional(self):
+        b = Board((12,20),(0,20),(1,1,5),(1,1,5),((4,1),(4,1),(2,1)))
+        panel = describe(b)
+        self.assertNotIn('Forced win',panel['odds'])
+        self.assertIn('Blessing',panel['confidence'])
+
+    def test_discard_keeps_observed_duration(self):
+        from session import Session
+        b = Board((16,20), (15,20), (5,5,5), turn=1, patterns=((3,1),))
+        with Session() as s:
+            s.observe(1,b)
+            s.observe(2,replace(b,turn=2,cards=((103,1),)))
+            discard = DiscardChoice(b.you,b.femme,((103,1),(1,1)),1,turn=2,patterns=b.patterns)
+            panel = describe(s.observe(3, discard).board)
+            self.assertIn('Win 100%',panel['odds'])
+
+    def test_other_rules_do_not_hide_last_call_assumption(self):
+        from evidence import Evidence
+        b = Board((0,30),(10,20),(1,1,1),rules=(14,),
+                  evidence=Evidence(1,transitions=((2,(2,),(),30),)))
+        self.assertIn('if Last Call stays',describe(b)['outlook'])
+
+    def test_equal_win_paid_reroll_threshold(self):
+        b = Board((1,50),(19,20),(3,3,3),placed=False,change_cost=10,coins=20,
+                  rules=(2,),patterns=((0,7),(3,1)))
+        self.assertEqual('Change',describe(b)['move'])
+        self.assertEqual('Lock In',describe(replace(b,patterns=((0,8),(3,1))))['move'])
+
+    def test_history_keeps_unknown_aim_out_of_timing_estimates(self):
+        from session import Session
+        b = Board((12,15),(14,18),(5,5,5),cards=((8,1),))
+        with Session() as s:
+            s.observe(1,b)
+            s.observe(2,replace(b,cards=(),known=(9,None,None)))
+            self.assertEqual(len(s.flips),1)
+            self.assertEqual(s.estimate(100,9),(0,.5))
+
+    def test_repeated_proposal_polls_do_not_inflate_observed_change_odds(self):
+        from session import Session
+        b = RuleChoice(9,20,100,(10,12),(15,30),((1,1),(2,1)),4)
+        with Session() as s:
+            for i in range(20):
+                s.observe(i*3,b)
+                s.observe(i*3+1,b)
+                s.observe(i*3+2,replace(b,rule=2,coins=80))
+                s.disconnect()
+            data = describe(s.observe(60,b).board)
+            self.assertIn('20 observed',data['confidence'])
+            self.assertIn('Triple',data['confidence'])

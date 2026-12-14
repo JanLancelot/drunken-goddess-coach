@@ -334,7 +334,7 @@ class TestOverkill(unittest.TestCase):
 
     def test_overkill_odds_propagate_through_check_and_blind_bless(self):
         b = Board((16,20),(10,20),(1,5,5),cards=((4,1),(4,1),(9,1),(1,1)))
-        plans = advise(b)
+        plans = advise(replace(b, evidence=Evidence(stacking_confirmed=True)))
         self.assertEqual((plans[0].move,plans[0].overkill), ('Check Left',1))
         blind = next(p for p in plans if p.move == 'Bless Left')
         self.assertAlmostEqual(blind.overkill, 2/3)
@@ -395,7 +395,7 @@ class TestOverkill(unittest.TestCase):
 
     def test_decree_can_overkill_with_blessed_water(self):
         b = Board((10,20),(16,20),(-3,1,1),(-3,None,None),
-                  ((4,1),)*3+((2,1),),rules=(13,))
+                  ((4,1),)*3+((2,1),),rules=(13,),evidence=Evidence(stacking_confirmed=True))
         p = advise(b)[0]
         self.assertEqual((p.own,p.foe,p.overkill),(2,24,1))
 

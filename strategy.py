@@ -102,7 +102,16 @@ def advise_rule(b):
         return 'Check price', effect
     if b.change_cost and b.coins < b.change_cost:
         return 'Accept', effect + ' You cannot afford Change.'
-    spend, reason = budget_purchase(b, emergency=room <= 5 or avoid and not escape)
+    if b.evidence and b.evidence.proposals:
+        # Re-evaluate observed replacements against today's hand and rules.
+        # A free price isolates the effect from the spending decision.
+        replacements = (replace(b, rule=rule, evidence=None, change_cost=0)
+                        for rule,_ in b.evidence.proposals)
+        if all(advise_rule(other)[0] == 'Change' for other in replacements):
+            return 'Accept', effect + ' All observed replacements also put this position at risk.'
+    low, high = bottle_values(b.rules + (b.rule,))
+    danger = room <= low or (room <= high and not escape)
+    spend, reason = budget_purchase(b, emergency=danger)
     return ('Change' if spend else 'Accept'), effect + reason
 
 
@@ -210,6 +219,12 @@ def project_with_setup(board, current, cap, need, cards, limit, draw_count, samp
 
 
 @dataclass(frozen=True)
+class Action:
+    card: int  # 0 for an ordinary drink
+    slot: int | None = None
+
+
+@dataclass(frozen=True)
 class Plan:
     move: str
     note: str
@@ -228,7 +243,11 @@ class Plan:
     overkill: float = 0
     future_overkill: float = 0
     sampled: bool = False
+    needs_stack: bool = False
     aim: int | None = None
+    covered: bool = True
+    first: Action | None = None
+    cooled: tuple = ()
     steps: float = 0
     next_finish: float = 0  # Next deal only, including .4 extra for an overkill
     setups: tuple = ()  # (threshold crossed, probability-weighted bonus)
@@ -243,7 +262,7 @@ class Plan:
 
     @property
     def forced(self):
-        return self.win == 1 and not self.sampled
+        return self.covered and self.win == 1 and not self.sampled and not self.needs_stack
 
 
 def urgency(room, need, strong):
@@ -327,7 +346,7 @@ def rank_plans(options):
     return tuple(ranked)
 
 
-def blend(title, note, branches, cost=0, steps=1):
+def blend(title, note, branches, cost=0, steps=1, first=None):
     weight = sum(w for w, _ in branches)
     def avg(attr):
         return sum(w * getattr(p, attr) for w, p in branches) / weight
@@ -340,7 +359,9 @@ def blend(title, note, branches, cost=0, steps=1):
                 avg('own'), avg('foe'), avg('cost') + cost, avg('future_win'), avg('future_bust'), avg('overflow'),
                 avg('future_room'), avg('future_need'), overkill=avg('overkill'),
                 future_overkill=avg('future_overkill'),
-                sampled=any(w and p.sampled for w,p in branches),
+                covered=all(p.forced for w,p in branches if w),
+                first=first, sampled=any(w and p.sampled for w,p in branches),
+                needs_stack=any(w and p.needs_stack for w,p in branches),
                 steps=steps + avg('steps'), next_finish=avg('next_finish'), setups=tuple(setups.items()))
 
 
@@ -409,7 +430,17 @@ def _advise(board, proof_deadline=None):
                     next_cap=cap, overkill=float(overkill))
 
     @lru_cache(None)
-    def finishes(rows, boosts, cool, mode, action_level):
+    def finishes(rows, boosts, cool, key, action_level):
+        modifiers = board.evidence.modifiers() if board.evidence else (penalty,)
+        alternatives = [finish_with_modifier(rows, boosts, cool, key, action_level, modifier)
+                        for modifier in modifiers]
+        # Compare the same play under each plausible lifetime. Do not
+        # invent a probability for a passive still being active.
+        return tuple(min(group, key=lambda pair: (-pair[0].bust, pair[0].win, pair[0].overkill,
+                                                  pair[0].score)) for group in zip(*alternatives))
+
+    def finish_with_modifier(rows, boosts, cool, key, action_level, penalty):
+        mode = NAMES.get(key, "Drink")
         relief, _, count = cool
         options = []
         prefix = ['Cool Off'] * count
@@ -465,7 +496,11 @@ def _advise(board, proof_deadline=None):
                 if weight and not result.bust and not result.win:
                     ongoing[(y+result.own,result.next_cap,fc-f-result.foe)] += weight
             mass = sum(w for w,_ in branches)
-            options.append((blend(title, note, branches, cost, steps=1+count),
+            first = Action(3) if count else Action(key,i)
+            plan = blend(title, note, branches, cost, steps=1+count, first=first)
+            if count:
+                plan = replace(plan, cooled=(y-relief, yc-cool[1]))
+            options.append((plan,
                             tuple((w/mass, pos) for pos,w in ongoing.items())))
         return tuple(options)
 
@@ -481,12 +516,12 @@ def _advise(board, proof_deadline=None):
                 cards = tuple(sorted(kept + ((1,check_rank),)*count))
                 excess = max(0, len(cards) + draw_count - limit)
                 if len(cards) > limit:
-                    cards = trim(cards,limit,cap-current,need,current)
+                    cards = trim(cards,limit,cap-current,need,current,board.rules)
                 future, bonus, setup = project_with_setup(
                     board, current, cap, need, cards, limit, draw_count, samples)
                 if setup:
                     setups[setup] += weight * bonus
-                inventory = draw_reserve(cards,limit,cap-current,need,current,board.draws,draw_count)
+                inventory = draw_reserve(cards,limit,cap-current,need,current,board.draws,draw_count,board.rules)
                 score += weight * (.58*future.score + 1.6*inventory + bonus)
                 next_finish += weight * future.first_finish
                 wins += weight * future.wins
@@ -544,10 +579,9 @@ def _advise(board, proof_deadline=None):
             for key in (0, 2, 5, 6, 9):
                 if key and not usable(key, meter):
                     continue
-                mode = NAMES[key] if key else 'Drink'
                 # Blessing can be applied before cooling. The final action
                 # needs to be playable at the reduced meter and limit.
-                plans = finishes(rows, state.boosts, cool, mode, usable(key, meter))
+                plans = finishes(rows, state.boosts, cool, key, usable(key, meter))
                 drinks = 2 if key == 2 else 0 if key in (6, 9) else 1
                 # After a redraw reduce the number of paths per hand to bound
                 # the product of many redraws and many future deals.
@@ -589,7 +623,7 @@ def _advise(board, proof_deadline=None):
                                     + ('cards.' if drinks == 2 else 'card.')
                                     + ' No protection this turn. ' + note)
                         cost = 1.2 if use else 0
-                        options.append(replace(plan, move=move, note=note,
+                        options.append(replace(plan, move=move, note=note, first=Action(7) if use else plan.first,
                                                score=plan.score+future-cost, cost=plan.cost+cost, steps=plan.steps+use,
                                                future_win=plan.win+won, future_bust=plan.bust+lost,
                                                overflow=overflow, future_room=room_left,
@@ -631,6 +665,9 @@ def _advise(board, proof_deadline=None):
                         continue
                     follow = search(boosted, after_reset, i)[0]
                     options.append(replace(follow, move=title+' → '+follow.move, steps=follow.steps+1,
+                                           first=Action(4,i),
+                                           needs_stack=follow.needs_stack or (state.boosts[i] > 1 and
+                                               not (board.evidence and board.evidence.stacking_confirmed)),
                                            score=follow.score-1.6, cost=follow.cost+1.6))
                 elif fixed_from is None:
                     branches: list[tuple[float, Plan]] = []
@@ -639,7 +676,7 @@ def _advise(board, proof_deadline=None):
                         follow = best(replace(boosted, known=changed(state.known, i, value)))
                         branches.append((weight, follow))
                         hints.append(f'{amount(value, factor)} → {follow.move}')
-                    options.append(blend(title, 'After reveal\n'+'\n'.join(hints), branches, 1.6))
+                    options.append(blend(title, 'After reveal\n'+'\n'.join(hints), branches, 1.6, first=Action(4,i)))
 
         if fixed_from is None and usable(1) and len(set(rows)) > 1:
             bonus = REVEAL[usable(1)]
@@ -656,7 +693,7 @@ def _advise(board, proof_deadline=None):
                 branches = [(w, best(replace(after, known=k)))
                             for k,w in groups.items() if w]
                 note = 'Recheck the advice after the reveal.'
-                options.append(blend('Check '+SLOTS[i], note, branches, .8))
+                options.append(blend('Check '+SLOTS[i], note, branches, .8, first=Action(1,i)))
 
         if not proof_deadline and fixed_from is None and usable(8):
             after = spend(8)
@@ -677,7 +714,7 @@ def _advise(board, proof_deadline=None):
                     p = chance if aim == -3 else 1-chance
                     branches = [(p, branches[0][1]), (1-p, branches[1][1])]
                 note = f'{preferred}{timing} Coin speed {speed}%. {model}. Recheck after the flip.'
-                options.append(replace(blend('Heaven or Hell → '+SLOTS[i], note, branches, 1.6), aim=aim))
+                options.append(replace(blend('Heaven or Hell → '+SLOTS[i], note, branches, 1.6, first=Action(8,i)), aim=aim))
 
         if not proof_deadline and allow_reset and usable(10):
             remaining = spend(10).cards
@@ -695,14 +732,16 @@ def _advise(board, proof_deadline=None):
                             # A bonus Check can restore hand size. Avoid
                             # cycling through a redraw of the same hand.
                             if len(new.cards) > limit:
-                                new = replace(new, cards=trim(new.cards, limit, yc-y, need, y))
+                                new = replace(new, cards=trim(new.cards, limit, yc-y, need, y, board.rules))
                             branches.append((weight*chance, search(new, True)[0]))
             if branches:
                 redraw = (f'Redraw {count} other active ' + ('card. ' if count == 1 else 'cards. ')
                           if count else '')
                 note = redraw + f'Bonus Check chance {bonus:.0%}. Recheck the new hand.'
-                redrawn = blend('Resetting Shot', note, branches, 1.5)
+                redrawn = blend('Resetting Shot', note, branches, 1.5, first=Action(10))
                 sampled = bool(count and comb(len(pool)+count-1, count) > 55)
+                if sampled and budget:
+                    budget.incomplete = True
                 options.append(replace(redrawn, sampled=sampled or redrawn.sampled))
         return rank_plans(options)
 
@@ -736,7 +775,7 @@ class Offer:
 def reroll_average(base):
     """Optimize separately after seeing each new shelf, before any reveals."""
     branches = []
-    estimated = False
+    estimated = any(k in base.rules for k in (3,4,5,11))
     for count, weight in base.patterns or STANDARD_PATTERNS:
         if not weight:
             continue

@@ -8,7 +8,7 @@ from threading import Event
 
 from card_power import COIN_SPEED, NAMES, OVERKILL_MARGIN, level
 from evidence import Effect, Evidence
-from strategy import Board, RuleChoice
+from strategy import Board, RuleChoice, SLOTS
 from forecast import DiscardChoice, passive
 
 
@@ -132,9 +132,9 @@ class Session:
         self.save()
         self.disconnect()
 
-    def _action(self, actual, expected=None):
+    def _action(self, actual, expected=None, *, advice=None):
         row = dict(at=self.time, action=actual)
-        advice = self.advice
+        advice = self.advice if advice is None else advice
         if advice:
             row['recommended'] = advice['action']
             if expected is not None:
@@ -154,6 +154,7 @@ class Session:
         self.ending = None
         self.previous: Board | RuleChoice | DiscardChoice | None = None
         self.effects: tuple[Effect,...] = ()
+        self.stacking_confirmed = False
         self.rule_price: int | None = None
         self.last_offer: Board | None = None
         self.last_deal: Board | None = None
@@ -169,7 +170,9 @@ class Session:
             elif old.pool != board.pool and not board.placed:
                 self._action('Change', action == 'Change')
         if isinstance(old, RuleChoice) and old.turn == board.turn:
-            if isinstance(board, RuleChoice) and old.rule != board.rule:
+            if isinstance(board, RuleChoice) and old.rules == board.rules and old.rule != board.rule:
+                self.events.append(dict(turn=board.turn, rules=board.rules,
+                                        proposal=old.rule, replacement=board.rule))
                 self._action('Change', action == 'Change')
             elif isinstance(board, Board) and old.rule in board.rules:
                 self._action('Accept', action == 'Accept')
@@ -181,20 +184,40 @@ class Session:
                 old.placed and board.placed and old.turn == board.turn and old.pool == board.pool):
             self.pending_flip = None
             return
+        if any(1 < a < b for a,b in zip(old.boosts,board.boosts)):
+            self.stacking_confirmed = True
         spent = Counter(old.cards) - Counter(board.cards)
         if spent.total() == 1 and len(old.cards) == len(board.cards)+1 and old.blocked == board.blocked:
             key, rank = next(iter(spent))
-            if key in NAMES:
-                name = {4:'Bless', 6:'Smash'}.get(key, NAMES[key])
-                self._action(name, action.startswith(name))
             if key == 8:
                 speed = COIN_SPEED[level(key, rank, old.you, old.rules)]
-                self.pending_flip = speed, (self.advice or {}).get('aim')
+                self.pending_flip = speed, self.advice or {}
+            elif key in NAMES:
+                matched = (self.advice or {}).get('card') == key
+                actual = NAMES[key]
+                if matched and key in (1,2,4,5,6,9):
+                    # A Check can reveal two glasses. Score a target only
+                    # when a single public change identifies the slot.
+                    slots = []
+                    if key == 1:
+                        slots = [i for i in range(3) if old.known[i] is None and board.known[i] is not None]
+                    elif key == 4:
+                        slots = [i for i in range(3) if board.boosts[i] > old.boosts[i]]
+                    if len(slots) == 1:
+                        actual += ' ' + SLOTS[slots[0]]
+                        matched = (self.advice or {}).get('slot') == slots[0]
+                    else:
+                        matched = None
+                self._action(actual, matched)
         if self.pending_flip:
             seen = [(i,v) for i,v in enumerate(board.known) if v in (-3,9) and old.known[i] != v]
             if len(seen) == 1:
-                speed, aim = self.pending_flip
+                speed, recommendation = self.pending_flip
+                aim = recommendation.get('aim')
                 slot, value = seen[0]
+                actual = 'Heaven or Hell → ' + SLOTS[slot]
+                self._action(actual, recommendation.get('card') == 8 and slot == recommendation.get('slot'),
+                             advice=recommendation)
                 self.flips.append(dict(at=self.time, turn=board.turn, speed=speed, slot=slot,
                                        drink=value, inferred=aim))
                 self.pending_flip = None
@@ -202,20 +225,23 @@ class Session:
 
     def _observe_effects(self, board):
         old = self.previous
-        if isinstance(board, DiscardChoice):
-            # The discard list may only contain a subset of the hand.
-            return tuple(Effect(k,None,None) for k,_ in board.cards if passive(k))
+        # A discard list can omit ineligible cards. Keep their ages in
+        # the session, but only project the visible eligible copies.
+        eligible_only = isinstance(board, DiscardChoice)
         copies = []
+        missing = list(self.effects)
         for key, count in Counter(k for k,_ in board.cards if passive(k)).items():
             prior = [e for e in self.effects if e.key == key]
             # Preserve the younger copy when the older one expires.
             prior.sort(key=lambda e: e.acquired if e.acquired is not None else -1)
-            copies.extend(prior[-count:])
+            for copy in prior[-count:]:
+                copies.append(copy)
+                missing.remove(copy)
             fresh = old and not old.blocked and 0 <= board.turn-old.turn <= 1
             for _ in range(count-len(prior)):
                 copies.append(Effect(key, board.turn, board.turn+2) if fresh else Effect(key,None,None))
-        self.effects = tuple(copies)
-        return self.effects
+        self.effects = tuple(copies + missing if eligible_only else copies)
+        return tuple(copies)
 
     def _observe_deal(self, b):
         if isinstance(b, RuleChoice):
@@ -249,9 +275,13 @@ class Session:
         transitions: Counter = Counter()
         shelves: Counter = Counter()
         income = []
+        proposals: Counter[int] = Counter()
         for row in self.events:
             if 'after' in row and board.turn < row['turn'] <= board.turn+model.depth:
                 transitions[row['turn'], tuple(row['before']), tuple(row['after'])] += 1
+            elif ('replacement' in row and isinstance(board, RuleChoice) and board.rule == row['proposal']
+                  and board.turn == row['turn'] and board.rules == tuple(row['rules'])):
+                proposals[row['replacement']] += 1
             elif 'pool' in row and any(k in row['rules'] for k in (3,4,5,11)):
                 shelves[tuple(row['rules']), row['pattern'], tuple(row['pool'])] += 1
             elif 'income' in row and tuple(row['rules']) == board.rules:
@@ -263,7 +293,9 @@ class Session:
                 totals[key[:2]] += n
             return tuple((*key,n) for key,n in counts.items() if totals[key[:2]] >= 20)
 
-        return replace(model, timing=timing, shelves=supported(shelves) or model.shelves,
+        return replace(model, timing=timing, stacking_confirmed=model.stacking_confirmed or self.stacking_confirmed,
+                       proposals=tuple(proposals.most_common()) if proposals.total() >= 20 else (),
+                       shelves=supported(shelves) or model.shelves,
                        transitions=supported(transitions) or model.transitions,
                        income=sum(income)/len(income) if len(income) >= 3 else None,
                        bottle_price=self.last_offer.change_cost if self.last_offer else None,
@@ -296,7 +328,7 @@ class Session:
             if prior.get('forced') and not new.get('forced'):
                 return False
             if not new.get('forced') and 'win' in new:
-                danger = new.get('avoids_danger') or prior.get('now',0)-new.get('now',0) >= .05
+                danger = prior.get('now',0)-new.get('now',0) >= .05
                 tied = all(abs(new[k]-prior[k]) <= .02000001 for k in ('win','overkill','bust'))
                 if tied and not danger:
                     return False

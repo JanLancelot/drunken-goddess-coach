@@ -16,7 +16,9 @@ class Evidence:
     effects: tuple[Effect, ...] = ()
 
     shelves: tuple = ()  # active rules, public pattern, final shelf, count
+    proposals: tuple = ()  # observed replacements of this proposal on this turn
     transitions: tuple = ()  # turn entering, before, after, count
+    stacking_confirmed: bool = False
     timing: tuple = ()  # speed, target, number of attempts, chance of success
     income: float | None = None
     bottle_price: int | None = None
@@ -34,6 +36,18 @@ class Evidence:
                        for e in self.effects if e.key == key),
                       key=lambda n: n if n is not None else -1)
 
+    def modifiers(self):
+        # Missing protection is worst for a drink, but active protection
+        # can reduce a Kiss transfer or trigger Femme's Blessing.
+        values = {0}
+        for e in self.effects:
+            delta = e.key-200 if e.key > 200 else 100-e.key
+            if e.expires is None:
+                values |= {v+delta for v in values}
+            elif e.expires > self.turn:
+                values = {v+delta for v in values}
+        return tuple(sorted(values))
+
     def modifier(self):
         # Assume unknown penalties persist and unknown protection is absent.
         return sum(e.key-200 if e.key > 200 else 100-e.key if e.expires is not None else 0
@@ -49,6 +63,10 @@ class Evidence:
             if rows:
                 return rows
         return ()
+
+    def changes(self, rules):
+        return any(before == rules and after != rules and self.turn < at <= self.turn+self.depth
+                   for at,before,after,_ in self.transitions)
 
     def next_rules(self, turn, rules, roll):
         changes = [(after, weight) for at, before, after, weight in self.transitions

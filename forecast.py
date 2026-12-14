@@ -88,14 +88,14 @@ def passive(key):
 
 
 @lru_cache(8192)
-def card_value(key, rank, meter, cap, near_win):
+def card_value(key, rank, meter, cap, near_win, rules):
     """Estimated meter points and combo availability before the limit.
 
     Each level adds only its marginal effect. Weight a future upgrade by
     distance to its threshold, with half credit at four meter points.
     """
-    active = level(key, rank, (meter, cap))
-    peak = level(key, rank, (cap-1, cap))
+    active = level(key, rank, (meter, cap), rules)
+    peak = level(key, rank, (cap-1, cap), rules)
     if not peak:
         return 0, 0
     high = cap-meter <= 6
@@ -128,7 +128,7 @@ def card_value(key, rank, meter, cap, near_win):
     value = power(active) if active else 0
     ready = float(bool(active))
     for lv in range(active+1,peak+1):
-        distance = threshold(key,lv,cap)-meter
+        distance = threshold(key,lv,cap,rules)-meter
         credit = 4/(4+distance)
         if lv == 1:
             ready = credit
@@ -137,8 +137,9 @@ def card_value(key, rank, meter, cap, near_win):
 
 
 @lru_cache(16384)
-def reserve(cards, room, need, meter):
+def reserve(cards, room, need, meter, rules=()):
     """Estimate useful retained power, discounting duplicates and locked pairs."""
+    unavailable = restricted(rules, cards)
     counts = Counter(k for k,_ in cards)
     ready: dict[int, float] = defaultdict(float)
     score = 0.0
@@ -146,7 +147,9 @@ def reserve(cards, room, need, meter):
         if passive(key):
             score -= passive(key) * 1.45
             continue
-        value, available = card_value(key, rank, meter, meter+room, need <= 5)
+        if unavailable:
+            continue
+        value, available = card_value(key, rank, meter, meter+room, need <= 5, rules)
         score += value / (1 + .55*(counts[key]-1))
         ready[key] = max(ready[key], available)
     score += ready[1]*(.9*ready[2] + .8*ready[4] + .6*ready[5])
@@ -159,23 +162,23 @@ def reserve(cards, room, need, meter):
 
 
 @lru_cache(8192)
-def trim(cards, limit, room, need, meter):
+def trim(cards, limit, room, need, meter, rules=()):
     """Keep strong combinations when a projected draw exceeds capacity."""
     while len(cards) > limit:
         cards = max((cards[:i]+cards[i+1:] for i in range(len(cards))
                      if not i or cards[i] != cards[i-1]),
-                    key=lambda hand: reserve(hand, room, need, meter))
+                    key=lambda hand: reserve(hand, room, need, meter, rules))
     return cards
 
 
 @lru_cache(32768)
-def draw_reserve(cards, limit, room, need, meter, draws, count):
+def draw_reserve(cards, limit, room, need, meter, draws, count, rules=()):
     """Expected value of the hand kept after seeing the incoming cards."""
     if not count:
-        return reserve(trim(cards,limit,room,need,meter),room,need,meter)
+        return reserve(trim(cards,limit,room,need,meter,rules),room,need,meter,rules)
     draws = draws or DEFAULT_DRAWS
     return sum(weight * draw_reserve(tuple(sorted(cards+((key,rank),))), limit,
-                                     room, need, meter, draws, count-1)
+                                     room, need, meter, draws, count-1, rules)
                for key,rank,weight in draws) / sum(weight for _,_,weight in draws)
 
 
@@ -290,7 +293,7 @@ def projection(y, cap, need, cards, limit, draws, patterns, draw_count=1, sample
                 strong = 0
             if incoming:
                 hand = trim(tuple(sorted(hand + ((draw1,) if incoming == 1 else (draw1,draw2)))),
-                            limit, maximum-current, left, current)
+                            limit, maximum-current, left, current, rules)
             ranks = dict(hand)
             surviving = [(k,n-1) for k,n in hand if passive(k) and n > 1]
             if freeze:
@@ -478,12 +481,12 @@ def projection(y, cap, need, cards, limit, draws, patterns, draw_count=1, sample
                 score += (85 + OVERKILL_BONUS * overkill) * (.95**step)
                 break
             hand = trim(tuple(sorted(surviving + [(k,ranks.get(k,1)) for k in keys+locked if not passive(k)])),
-                        limit, maximum-current, left, current)
+                        limit, maximum-current, left, current, rules)
         else:
             room = maximum-current
             room_total += room
             need_total += left
-            strength = reserve(hand, room, left, current)
+            strength = reserve(hand, room, left, current, rules)
             # Heuristic target after the horizon: gain about half as much as Femme.
             margin = room + .65*strength - .52*left
             score += 68*margin/(12 + abs(margin))
@@ -501,12 +504,14 @@ def discard_options(you, femme, cards, required, draws, patterns, rules=(), evid
     y,cap = you
     need = femme[1]-femme[0]
     limit = len(cards)-required
+    budget = active.get()
     if comb(len(cards), required) <= 1024:
         hands = set(combinations(sorted(cards), limit))
     else:
-        hands = {trim(tuple(sorted(cards)), limit, cap-y, need, y)}
+        if budget:
+            budget.incomplete = True
+        hands = {trim(tuple(sorted(cards)), limit, cap-y, need, y, rules)}
     results: list[DiscardPlan] = []
-    budget = active.get()
     for hand in sorted(hands):
         if budget and results:
             try:
@@ -516,7 +521,7 @@ def discard_options(you, femme, cards, required, draws, patterns, rules=(), evid
         drop = tuple(sorted((Counter(cards)-Counter(hand)).elements()))
         value, wins, busts, _, _, overkills = forecast_details(
             y,cap,need,hand,limit,draws,patterns,0,12 if budget and budget.preliminary else 48,rules,femme_cap=femme[1],evidence=evidence,offset=0)
-        value += 2*reserve(hand,cap-y,need,y)
+        value += 2*reserve(hand,cap-y,need,y,rules)
         results.append(DiscardPlan(drop,hand,value,wins,busts,overkills))
     reference = best_discard_win(results)
     def rank(p):
