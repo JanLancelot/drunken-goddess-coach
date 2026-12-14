@@ -1,0 +1,411 @@
+"""Bounded simulations from a public position. No process access or live randomness."""
+from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import combinations
+from math import comb
+from random import Random
+from typing import NamedTuple
+
+from card_power import (BELL, HALVE, RESET_CHECK, REVEAL, SMASH_CHECKS,
+                        OVERKILL_BONUS, OVERKILL_MARGIN, cool_effect, glass_gain, halved, level, resolve_drinks, threshold)
+
+DEPTH = 4
+DEFAULT_DRAWS = ((1, 1, 70), (2, 1, 20), (3, 1, 10))
+DEFAULT_PATTERNS = ((0, 5), (1, 45), (2, 45), (3, 5))
+
+
+@dataclass(frozen=True)
+class DiscardChoice:
+    you: tuple
+    femme: tuple
+    cards: tuple
+    required: int
+    selected: tuple = ()
+    blocked: int = 0
+    selected_blocked: int = 0
+    turn: int = 1
+    draws: tuple = DEFAULT_DRAWS
+    patterns: tuple = ()
+    rules: tuple = ()
+
+
+@dataclass(frozen=True)
+class DiscardPlan:
+    drop: tuple
+    keep: tuple
+    score: float
+    wins: float
+    busts: float
+    overkills: float
+
+
+def passive(key):
+    if 101 <= key <= 104:
+        return 100-key
+    if 201 <= key <= 204:
+        return key-200
+    return 0
+
+
+@lru_cache(8192)
+def card_value(key, rank, meter, cap, near_win):
+    """Estimated meter points and combo availability before the limit.
+
+    Each level adds only its marginal effect. Weight a future upgrade by
+    distance to its threshold, with half credit at four meter points.
+    """
+    active = level(key, rank, (meter, cap))
+    peak = level(key, rank, (cap-1, cap))
+    if not peak:
+        return 0, 0
+    high = cap-meter <= 6
+    if key == 3:
+        relief, loss = cool_effect(meter, active)
+        now = max(0, relief-loss)
+        relief, loss = cool_effect(cap-1, peak)
+        later = max(0, relief-loss)
+        return (now + .5*(later-now)) * (1 if high else .75), 0
+
+    def power(lv):
+        if key == 1:
+            return 2.1 + 4/3*REVEAL[lv] + near_win
+        if key == 2:
+            return (.6 if high else 1.3) + 2*HALVE[lv]
+        if key == 4:
+            return 2.5*lv
+        if key == 5:
+            return 4*BELL[lv]
+        if key == 6:
+            return (5 if high else 2.6) + near_win + SMASH_CHECKS[lv]
+        if key == 7:
+            return 1.1*lv
+        if key == 8:
+            return 2.6  # Coin speed changes, modeled odds stay even.
+        if key == 9:
+            return (5.5 if high else 1.3) + near_win + lv-1
+        return 1.4 + 2.1*RESET_CHECK[lv]
+
+    value = power(active) if active else 0
+    ready = float(bool(active))
+    for lv in range(active+1,peak+1):
+        distance = threshold(key,lv,cap)-meter
+        credit = 4/(4+distance)
+        if lv == 1:
+            ready = credit
+        value += credit * (power(lv) - (power(lv-1) if lv > 1 else 0))
+    return value, ready
+
+
+@lru_cache(16384)
+def reserve(cards, room, need, meter):
+    """Estimate useful retained power, discounting duplicates and locked pairs."""
+    counts = Counter(k for k,_ in cards)
+    ready = Counter()
+    score = 0
+    for key, rank in cards:
+        if passive(key):
+            score -= passive(key) * 1.45
+            continue
+        value, available = card_value(key, rank, meter, meter+room, need <= 5)
+        score += value / (1 + .55*(counts[key]-1))
+        ready[key] = max(ready[key], available)
+    score += ready[1]*(.9*ready[2] + .8*ready[4] + .6*ready[5])
+    score += 1.4*ready[4]*max(ready[5],ready[2],ready[9])
+    if counts[4] > 1 and need > 5:
+        score += 1.5*ready[4]
+    if room > 3:
+        score += .9*ready[7]*ready[2]
+    return score
+
+
+@lru_cache(8192)
+def trim(cards, limit, room, need, meter):
+    """Keep strong combinations when a projected draw exceeds capacity."""
+    while len(cards) > limit:
+        cards = max((cards[:i]+cards[i+1:] for i in range(len(cards))
+                     if not i or cards[i] != cards[i-1]),
+                    key=lambda hand: reserve(hand, room, need, meter))
+    return cards
+
+
+@lru_cache(32768)
+def draw_reserve(cards, limit, room, need, meter, draws, count):
+    """Expected value of the hand kept after seeing the incoming cards."""
+    if not count:
+        return reserve(trim(cards,limit,room,need,meter),room,need,meter)
+    draws = draws or DEFAULT_DRAWS
+    return sum(weight * draw_reserve(tuple(sorted(cards+((key,rank),))), limit,
+                                     room, need, meter, draws, count-1)
+               for key,rank,weight in draws) / sum(weight for _,_,weight in draws)
+
+
+@lru_cache(128)
+def scenarios(draws, patterns, count):
+    # Common stratified samples let competing plans face the same future deals.
+    rng = Random(1703)
+    flips = Random(3081)
+    effects = Random(4027)
+    def column(entries):
+        total = sum(w for _,w in entries)
+        values = []
+        for i in range(count):
+            threshold = (i + .5) * total / count
+            for value, weight in entries:
+                threshold -= weight
+                if threshold <= 0:
+                    values.append(value)
+                    break
+        rng.shuffle(values)
+        return values
+    cards = [((key,rank),w) for key,rank,w in draws]
+    steps = []
+    for _ in range(DEPTH):
+        steps.append(tuple(zip(column(patterns), column(cards), column(cards),
+                               (rng.random() for _ in range(count)),
+                               (rng.random() for _ in range(count)),
+                               (rng.random() for _ in range(count)),
+                               (rng.random() for _ in range(count)),
+                               (flips.random() for _ in range(count)),
+                               (effects.random() for _ in range(count)))))
+    return tuple(zip(*steps))
+
+
+class Projection(NamedTuple):
+    score: float
+    wins: float
+    busts: float
+    room: float
+    need: float
+    overkills: float
+    first_finish: float
+    first_value: float
+
+
+def forecast(*args, **kwargs):
+    """Retain the original five-value interface for meter projections."""
+    return forecast_details(*args, **kwargs)[:5]
+
+
+def forecast_details(*args, **kwargs):
+    return projection(*args, **kwargs)[:6]
+
+
+def next_turn_value(room, left):
+    """Extra preference for an upgrade that delivers on the very next deal."""
+    if room <= 0:
+        return -16
+    if left <= 0:
+        return 24 + 14 * (left <= -OVERKILL_MARGIN)
+    return min(6, room) - min(12, left)
+
+
+@lru_cache(65536)
+def projection(y, cap, need, cards, limit, draws, patterns, draw_count=1, samples=12,
+               first_rules=(), freeze=None, femme_cap=float("inf")):
+    """Simulate four turns, also measuring the first deal separately.
+
+    A frozen run replays just that deal with a held card capped at its
+    earlier level. Both runs trim the same draws and see the same bottles,
+    reveals and effect rolls. The frozen result never feeds the displayed odds.
+    """
+    # Estimate the outcome conditional on active scoring rules remaining
+    # in effect. A new proposal causes the panel to replan.
+    rules = first_rules
+    paths = scenarios(draws or DEFAULT_DRAWS, patterns or DEFAULT_PATTERNS, samples)
+    check_rank = next((rank for key,rank,_ in draws if key == 1), 1)
+    score = wins = overkills = busts = room_total = need_total = 0
+    first_value = first_finish = 0
+    for path in paths:
+        current, maximum, left = y, cap, need
+        hand, incoming = cards, draw_count
+        for step, (strong, draw1, draw2, reveal, bonus, take, other, flip, proc) in enumerate(path):
+            if step == 2:
+                hand = tuple(c for c in hand if not passive(c[0]))
+            if incoming:
+                hand = trim(tuple(sorted(hand + ((draw1,) if incoming == 1 else (draw1,draw2)))),
+                            limit, maximum-current, left, current)
+            ranks = dict(hand)
+            if freeze:
+                key, old_level = freeze
+                if key in ranks:
+                    ranks[key] = min(ranks[key], old_level)
+            # Locked cards still occupy hand slots but cannot be played.
+            keys = [k for k,_ in hand]
+            locked = []
+            if 9 in rules:
+                locked = [k for k in keys if not passive(k) and
+                          not level(k, ranks[k], (current,maximum), rules)]
+            elif freeze and not old_level:
+                locked = [key] * keys.count(key)
+            if locked:
+                keys = [k for k in keys if k not in locked]
+            room = maximum-current
+            tax = sum(passive(k) for k in keys)
+            incoming = 1
+            # Without information, every glass has the same probability.
+            chance = strong/3
+            identified = strong in (0,3)
+            if current >= 1 and 1 in keys and not identified:
+                keys.remove(1)
+                rank = level(1,ranks[1],(current,maximum),rules)
+                identified = bonus < REVEAL[rank]
+                if strong == 1:
+                    chance = 0
+                    identified |= reveal < 1/3
+                else:
+                    chance = 0 if identified or reveal < 1/3 else .5
+                    identified |= chance == 0
+                if not identified and 1 in keys and (strong == 2 or 4 in keys or 2 in keys):
+                    keys.remove(1)
+                    identified, chance = True, 0
+            # Check at the original level. Only spend Cool Off if the
+            # remaining risk warrants it, before sampling the hidden drink.
+            # Set up at full strength before any drop in meter.
+            before = (current, maximum)
+            blessing = level(4,ranks.get(4,0),before,rules) if strong else 0
+            doping = level(7,ranks.get(7,0),before,rules)
+            # On 1/5/5 one reveal always identifies a 5. A blind hit
+            # on the 1 changes the weak drink, too.
+            weak = 1
+            if blessing and strong == 2 and chance == 2/3:
+                if reveal < 1/3:
+                    keys.remove(4)
+                    weak = 1 + blessing
+                    identified, chance = True, 0
+                else:
+                    chance = .5
+            known_strong = identified or strong == 2 and chance == .5
+            low = glass_gain(weak, tax)
+            high_gain = glass_gain(5, tax)
+            danger = room <= (high_gain if chance else low)
+            # A known strong target can be stacked before cooling, then
+            # taken with Kiss or left for Femme. Stop once it can overkill.
+            boosted = 5
+            while known_strong and blessing and 4 in keys and boosted < min(99, left + OVERKILL_MARGIN):
+                boosted = min(99, boosted*(blessing+1))
+                keys.remove(4)
+            extra = boosted-5
+            transfer = current >= maximum-4 and 9 in keys and (strong or danger or left <= 2)
+            skip = current >= 2 and 6 in keys and (danger or strong == 3)
+            if danger and not (transfer or skip) and current >= 2 and 3 in keys:
+                rank = level(3,ranks[3],before,rules)
+                relief, loss = cool_effect(current, rank)
+                if relief > loss:
+                    current -= relief
+                    maximum -= loss
+                    keys.remove(3)
+                    room = maximum-current
+            # Commit before sampling unresolved drinks.
+            kiss = 0
+            if transfer:
+                own = 0
+                first = 1 if strong and known_strong else int(take < strong/3)
+                kiss = glass_gain(1 + 4*first + extra, tax)
+                foe = 5 if other < (strong-first)/2 else weak
+                locked = []
+                keys = [1]*(level(9,ranks[9],before,rules)-1)
+                ranks[1] = check_rank
+                incoming = 0
+            elif skip:
+                keys.remove(6)
+                own = 0
+                pick_high = min(strong,2)/2 if identified else .75 if known_strong else strong/3
+                foe = (5 if other < pick_high else weak) + extra*(other < .5)
+                # Breakthrough rewards Checks, not ordinary random draws.
+                checks = SMASH_CHECKS[level(6,ranks[6],before,rules)]
+                keys += [1]*(int(checks) + int(proc < checks % 1))
+                ranks[1] = check_rank
+                incoming = 0
+            elif 8 in keys and level(8,ranks[8],(current,maximum),rules) and room <= 5+tax and chance:
+                keys.remove(8)
+                own = glass_gain(-3 if flip < .5 else 1 + 4*(take < chance), tax)
+                foe = 9 if flip >= .5 and other < .5 else 1 + 4*(other < strong/3)
+            else:
+                pair = low + (high_gain if strong == 2 else low)
+                double_level = level(2,ranks[2],(current,maximum),rules) if 2 in keys else 0
+                use_two = (double_level and room > pair and
+                           (strong == 0 and len(keys) + len(locked) < limit or
+                            strong == 1 and identified and (extra or left <= 5 or 7 in keys) or
+                            strong == 2 and known_strong and boosted >= left and
+                            (chance or left > 5 or boosted >= left + OVERKILL_MARGIN)))
+                if use_two:
+                    keys.remove(2)
+                    own, foe, incoming = pair, boosted if strong else 1, 2
+                    if proc < HALVE[double_level]:
+                        own = halved(own)
+                else:
+                    bell_level = level(5,ranks[5],(current,maximum),rules) if 5 in keys else 0
+                    if bell_level and strong and (strong >= 2 or extra or chance == 0):
+                        keys.remove(5)
+                        bell = BELL[bell_level]
+                    else:
+                        bell = 0
+                    high = int(take < chance)
+                    own = high_gain if high else low
+                    remain = strong-high
+                    if other < bell:
+                        foe = 5*remain + weak*(2-remain) + extra
+                    else:
+                        pick = (other-bell)/(1-bell)
+                        foe = (5 if pick < remain/2 else weak) + extra*(pick < .5)
+                if doping and step < DEPTH-1:
+                    keys.remove(7)
+                    keys += [100+doping]*incoming
+            maximum, left = resolve_drinks(maximum, current + own - before[0],
+                                          left, femme_cap, foe, kiss, rules)
+            current = max(0,current+own)
+            if step == 0:
+                first_value += next_turn_value(maximum-current, left)
+                if current < maximum and left <= 0:
+                    first_finish += 1 + .4 * (left <= -OVERKILL_MARGIN)
+                if freeze:
+                    break
+            if current >= maximum:
+                busts += 1
+                score -= (22 if left <= 0 else 85) * (.95**step)
+                break
+            if left <= 0:
+                wins += 1
+                overkill = left <= -OVERKILL_MARGIN
+                overkills += overkill
+                score += (85 + OVERKILL_BONUS * overkill) * (.95**step)
+                break
+            hand = trim(tuple(sorted((k,ranks.get(k,1)) for k in keys+locked)),
+                        limit, maximum-current, left, current)
+        else:
+            room = maximum-current
+            room_total += room
+            need_total += left
+            strength = reserve(hand, room, left, current)
+            # Heuristic target after the horizon: gain about half as much as Femme.
+            margin = room + .65*strength - .52*left
+            score += 68*margin/(12 + abs(margin))
+    return Projection(score/samples, wins/samples, busts/samples, room_total/samples,
+                      need_total/samples, overkills/samples, first_finish/samples, first_value/samples)
+
+
+@lru_cache(512)
+def discard_options(you, femme, cards, required, draws, patterns, rules=()):
+    if required < 1 or required > len(cards):
+        return ()
+    y,cap = you
+    need = femme[1]-femme[0]
+    limit = len(cards)-required
+    if comb(len(cards), required) <= 1024:
+        hands = set(combinations(sorted(cards), limit))
+    else:
+        hands = {trim(tuple(sorted(cards)), limit, cap-y, need, y)}
+    results = []
+    for hand in sorted(hands):
+        drop = tuple(sorted((Counter(cards)-Counter(hand)).elements()))
+        value, wins, busts, _, _, overkills = forecast_details(
+            y,cap,need,hand,limit,draws,patterns,0,48,rules,femme_cap=femme[1])
+        value += 2*reserve(hand,cap-y,need,y)
+        results.append(DiscardPlan(drop,hand,value,wins,busts,overkills))
+    return tuple(sorted(results,key=lambda p: (p.score, -p.busts, p.wins), reverse=True))
+
+
+def advise_discard(choice):
+    return discard_options(choice.you, choice.femme, choice.cards, choice.required,
+                           choice.draws, choice.patterns, choice.rules)

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shot odds · Drunken Goddess Reflux</title>
+<style>
+*{box-sizing:border-box}
+body{background:#18131d;color:#f6ede0;margin:0;font:16px/1.5 system-ui,sans-serif}
+main{margin:4vh auto;padding:18px;width:min(100%,760px)}
+header,section{border-bottom:1px solid #514151;padding:19px 0}
+header small,h2{font:bold 13px/1.6 system-ui;letter-spacing:.12em;text-transform:uppercase;color:#efaa8e}
+h1{font:normal clamp(40px,8vw,60px)/1.1 Georgia,serif;letter-spacing:-.04em;margin:8px 0}
+p{margin:8px 0;color:#d4c6cd}
+h2{margin:0 0 10px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(5px,2vw,15px)}
+input,select,button{font:inherit;color:inherit;background:#2a212f;border:1px solid #695264;border-radius:8px;padding:8px}
+button,select{cursor:pointer}
+button{padding:6px 12px;font-size:14px}
+button:hover,select:hover{border-color:#efaa8e}
+input,select{width:100%;text-align:center}
+input{font-size:24px;font-weight:600}
+nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+article{background:#251e2b;text-align:center;border-radius:12px;padding:12px clamp(5px,2vw,14px)}
+label{font-weight:600}
+select{margin:8px 0 12px;padding:8px 0}
+.row{display:flex;justify-content:space-between;align-items:baseline;font-size:clamp(13px,3.6vw,16px)}
+.row strong{font-size:1.3em}
+.row span{color:#d4c6cd}
+.track{height:5px;background:#49394e;margin:3px 0 10px;border-radius:8px}
+.track div{height:100%;background:#e7ac86;border-radius:8px}
+.known .track div{background:#80d5c1}
+#tip{margin-top:16px;font-size:18px;color:#a0e5d2}
+details{margin-top:20px;font-size:15px}
+summary{cursor:pointer}
+footer{font-size:14px;color:#c3adbf;margin-top:20px}
+</style>
+<main>
+<header>
+<small>Drunken Goddess Reflux</small>
+<h1>Shot odds</h1>
+<p>Enter the three bottle values in any order. Mark any glasses you reveal with Check.</p>
+</header>
+<section>
+<h2>Bottle values</h2>
+<div class="grid">
+<input type="number" aria-label="Bottle 1" step="1" required value="1">
+<input type="number" aria-label="Bottle 2" step="1" required value="5">
+<input type="number" aria-label="Bottle 3" step="1" required value="5">
+</div>
+<nav aria-label="Example rounds">
+<button data-pool="1,1,5">1 · 1 · 5</button>
+<button data-pool="1,5,5">1 · 5 · 5</button>
+<button data-pool="-3,1,9">−3 · 1 · 9</button>
+<button id="reset">Clear reveals</button>
+</nav>
+</section>
+<section>
+<h2>Chance of each value</h2>
+<div class="grid" id="glasses"></div>
+<div id="tip" role="status"></div>
+</section>
+<details>
+<summary>How the shuffle works</summary>
+<p>The normal shuffle reassigns the drinks separately from the glass animation. Each bottle is effectively equally likely to end up in any position. The calculation counts all six arrangements, including repeated values, and keeps those consistent with your reveals.</p>
+<p>With 1, 5, 5, a single Check gives you a 2 in 3 chance of picking the 1 if you take it when revealed and otherwise choose either hidden glass. With 1, 1, 5, one Check guarantees you can take a 1.</p>
+<p>Check at Lv. 2, Lv. 3 and MAX has a 30%, 60% and 90% chance respectively to reveal a second glass. Two reveals settle the third by elimination.</p>
+</details>
+<footer>Manual input only. Use the values before any individual glass modifiers. If a trick replaces a drink, the original pool may no longer apply. This page runs offline and has no connection to the game.</footer>
+</main>
+<script>
+const positions=['Left','Center','Right'];
+const boxes=[...document.querySelectorAll('input')];
+const tip=document.querySelector('#tip');
+const glasses=document.querySelector('#glasses');
+glasses.innerHTML=positions.map(pos=>`<article><label>${pos}<select aria-label="${pos} reveal"></select></label><div class="odds"></div></article>`).join('');
+const selects=[...glasses.querySelectorAll('select')];
+function render(reset=false){
+ const pool=boxes.map(input=>input.valueAsNumber);
+ const valid=pool.every(Number.isSafeInteger);
+ const values=valid?[...new Set(pool)].sort((a,b)=>a-b):[];
+ const picked=selects.map(select=>reset?'':select.value);
+ const used=v=>picked.filter(p=>p===String(v)).length;
+ const count=(a,v)=>a.filter(x=>x===v).length;
+ const orders=[[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+ const options=valid?orders.map(order=>order.map(i=>pool[i])).filter(row=>row.every((v,i)=>!picked[i]||v===Number(picked[i]))):[];
+ const certain=[];
+ selects.forEach((select,i)=>{
+   select.replaceChildren(new Option('Hidden',''));
+   for(const v of values){
+     const opt=new Option(v,String(v));
+     opt.disabled=used(v)>=count(pool,v)&&picked[i]!==String(v);
+     select.add(opt);
+   }
+   select.disabled=!valid;
+   select.value=picked[i];
+   const card=select.closest('article');
+   const possible=values.filter(v=>options.some(row=>row[i]===v));
+   if(possible.length===1)certain.push(i);
+   card.classList.toggle('known',possible.length===1);
+   card.querySelector('.odds').innerHTML=possible.map(v=>{
+     const odds=100*options.filter(row=>row[i]===v).length/options.length;
+     return `<div class="row"><strong>${v}</strong><span>${Math.round(odds*10)/10}%</span></div><div class="track"><div style="width:${odds}%"></div></div>`;
+   }).join('');
+ });
+ if(!valid){tip.textContent='Enter three whole numbers.';return}
+ const lowest=values[0];
+ const best=certain.filter(i=>options[0][i]===lowest);
+ const hidden=positions.filter((_,i)=>!picked[i]).map(pos=>pos.toLowerCase());
+ if(values.length===1)tip.textContent='Every glass is '+lowest+'. Save your Check.';
+ else if(best.length)tip.textContent='Lowest value guaranteed at '+best.map(i=>positions[i].toLowerCase()).join(' and ')+ ' ('+lowest+').';
+ else if(picked.some(Boolean))tip.textContent='The '+hidden.join(' and ')+' glasses each have a 50% chance of holding '+lowest+'.';
+ else tip.textContent='All positions have the same odds. '+(count(pool,lowest)===2?'One Check guarantees you can pick '+lowest+'.':'One basic Check improves your chance of picking '+lowest+' from 1 in 3 to 2 in 3.');
+}
+boxes.forEach(input=>input.oninput=()=>render(true));
+selects.forEach(select=>select.onchange=()=>render());
+document.querySelectorAll('[data-pool]').forEach(btn=>btn.onclick=()=>{
+ btn.dataset.pool.split(',').forEach((v,i)=>boxes[i].value=v);
+ render(true);
+});
+document.querySelector('#reset').onclick=()=>render(true);
+render(true);
+</script>
+</html>
