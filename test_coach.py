@@ -6,6 +6,7 @@ from unittest.mock import patch
 from dataclasses import replace
 
 from card_power import threshold
+from evidence import Evidence
 from forecast import (DEFAULT_DRAWS, DiscardChoice, advise_discard, cool_effect,
                       draw_reserve, forecast, reserve)
 from strategy import (Board, RuleChoice, advise, advise_rule, evaluate_offer, layouts, level,
@@ -16,6 +17,20 @@ if sys.platform == 'win32':
 
 
 class TestRuleForecast(unittest.TestCase):
+    def test_triple_next_deal_reaches_exact_overkill(self):
+        # Femme goes 22 -> 25 -> 40. We go 1 -> 4 -> 19.
+        b = Board((1,40),(22,30),(3,3,3),rules=(2,),
+                  patterns=((3,1),),draws=((1,1,1),))
+        p = advise(b)[0]
+        self.assertEqual((p.win,p.future_win,p.future_overkill,p.future_bust), (0,1,1,0))
+
+    def test_armageddon_water_reduces_both_meters_on_future_deals(self):
+        # After a 9 each and four -3s, the meters are 7 and 0.
+        b = Board((10,30),(1,30),(9,9,9),rules=(11,),
+                  patterns=((0,1),),draws=((1,1,1),))
+        p = advise(b)[0]
+        self.assertEqual((p.future_room,p.future_need), (23,30))
+
     def test_last_call_cannot_win_on_standard_drinks_alone(self):
         b = Board((1,20),(17,20),(1,1,1),rules=(14,))
         self.assertEqual(advise(b)[0].future_win, 0)
@@ -26,6 +41,18 @@ class TestRuleForecast(unittest.TestCase):
         # 17 -> 18 -> 19 -> 14 (reset) -> 15 -> 16.
         p = advise(replace(b,rules=(14,)))[0]
         self.assertEqual((p.future_win,p.future_overkill,p.future_need), (0,0,4))
+
+    def test_sudden_death_discard_keeps_breakthrough_to_survive(self):
+        # Even the weakest pattern deals three 5s. Check cannot save us.
+        d = DiscardChoice((17,20),(15,20),((1,1),(6,1)),1,rules=(8,),
+                          patterns=((0,1),),draws=((1,1,1),))
+        best, other = advise_discard(d)
+        self.assertEqual((best.drop,best.wins,other.busts), (((1,1),),1,1))
+
+    def test_breakthrough_leaves_a_tripled_drink_under_sudden_death(self):
+        d = DiscardChoice((17,20),(15,20),((6,1),(6,1)),1,rules=(2,8),
+                          patterns=((0,1),),draws=((1,1,1),))
+        self.assertEqual(advise_discard(d)[0].overkills,1)
 
     def test_last_call_discard_does_not_count_ordinary_wins(self):
         d = DiscardChoice((1,20),(17,20),((1,1),(1,1)),1,
@@ -48,6 +75,44 @@ class TestRuleForecast(unittest.TestCase):
         p = next(p for p in advise(b) if p.move == 'Drink Left')
         self.assertEqual((p.future_win,p.future_overkill,p.future_bust), (1,1,0))
 
+    def test_double_fist_leaves_the_third_tripled_weak_drink(self):
+        # After a 3 each, we can take two more 3s and Femme needs exactly 3.
+        b = Board((1,12),(14,20),(3,3,3),rules=(2,),
+                  patterns=((0,1),),draws=((2,1,1),))
+        self.assertEqual(advise(b)[0].future_win,1)
+
+    def test_double_fist_secures_a_known_tripled_finisher(self):
+        # Two Checks locate the 15. Taking both 3s leaves us at 9/10.
+        d = DiscardChoice((3,10),(10,20),((1,1),(1,1),(2,1),(10,1)),1,
+                          rules=(2,),patterns=((1,1),),draws=((1,1,1),))
+        plan = next(p for p in advise_discard(d) if p.drop == ((10,1),))
+        self.assertEqual(plan.wins,1)
+
+    def test_blind_blessing_cannot_make_a_tripled_weak_glass_safe(self):
+        # Even the smallest drink is lethal at 10/13. Blessing a 3 makes it 6.
+        d = DiscardChoice((10,13),(15,20),((4,1),(4,1)),1,rules=(2,),
+                          patterns=((2,1),),draws=((1,1,1),))
+        self.assertEqual(advise_discard(d)[0].busts,1)
+
+    def test_flip_leaves_the_two_untouched_fifteens_for_femme(self):
+        # With ten points of room, even a +9 replacement is safe to drink.
+        # Whichever side lands, Femme takes 15 for exact overkill.
+        d = DiscardChoice((10,20),(15,20),((8,1),(8,1)),1,rules=(2,),
+                          patterns=((3,1),),draws=((1,1,1),))
+        self.assertEqual(advise_discard(d)[0].overkills,1)
+
+    def test_flip_avoids_blind_fifteen_when_either_replacement_is_safe(self):
+        # Both -3 and +9 leave us below 20. Even a remaining 3 finishes.
+        d = DiscardChoice((10,20),(17,20),((8,1),(8,1)),1,rules=(2,),
+                          patterns=((1,1),),draws=((1,1,1),))
+        self.assertEqual(advise_discard(d)[0].wins,1)
+
+    def test_max_bell_counts_both_doubled_drinks(self):
+        # Bell is MAX at 46. Two 10s take Femme from 10 to 30.
+        d = DiscardChoice((46,60),(10,20),((5,4),(5,4)),1,rules=(1,),
+                          patterns=((3,1),),draws=((1,1,1),))
+        self.assertEqual(advise_discard(d)[0].overkills,1)
+
     def test_decree_reverses_future_gains_and_stops_at_zero(self):
         b = Board((1,20),(17,20),(1,1,1),patterns=((0,1),),draws=((1,1,1),),rules=(13,))
         p = advise(b)[0]
@@ -58,6 +123,14 @@ class TestRuleForecast(unittest.TestCase):
         b = Board((1,20),(17,20),(1,1,1),patterns=((0,1),),draws=((1,1,1),),rules=(17,))
         p = advise(b)[0]
         self.assertEqual((p.win,p.bust,p.future_win,p.future_bust),(0,0,0,1))
+
+    def test_double_reroll_avoids_busting_on_the_next_weak_drink(self):
+        # Keep puts us at 11/13. Another 2 busts us even as Femme hits 21.
+        # Rolling all weak bottles leaves us at 11/13 after five turns.
+        b = Board((1,13),(9,20),(10,10,10),rules=(1,),placed=False,
+                  change_cost=0,patterns=((0,1),),draws=((1,1,1),))
+        offer = evaluate_offer(b)
+        self.assertEqual((offer.change,offer.keep.future_bust,offer.roll.future_room), (True,1,2))
 
     def test_last_call_offer_keeps_rules_through_reroll(self):
         b = Board((1,20),(17,20),(1,1,1),patterns=((0,1),),rules=(14,),
@@ -72,6 +145,12 @@ class TestRuleForecast(unittest.TestCase):
         fog = advise_discard(replace(d,rules=(9,)))[0]
         self.assertEqual((fog.wins,fog.busts),(0,1))
 
+    def test_armageddon_kiss_transfers_a_nine_and_leaves_a_nine(self):
+        # 12 + 9 + 9 reaches the exact overkill target of 30.
+        d = DiscardChoice((19,20),(12,20),((9,1),(9,1)),1,rules=(11,),
+                          patterns=((3,1),),draws=((1,1,1),))
+        self.assertEqual(advise_discard(d)[0].overkills,1)
+
     def test_kiss_cannot_transfer_a_five_from_three_ones(self):
         d = DiscardChoice((19,20),(14,20),((9,1),(9,1)),1,
                           patterns=((0,1),),draws=((1,1,1),))
@@ -82,10 +161,22 @@ class TestRuleForecast(unittest.TestCase):
 class TestIntoxicationSetup(unittest.TestCase):
     def setUp(self):
         self.kiss = Board((23,32),(22,30),(1,5,5),(1,5,5),((1,2),(4,2),(9,2)))
-        self.bless = Board((17,32),(13,30),(1,5,5),(1,5,5),((4,2),(5,2)))
+        self.bless = Board((17,32),(12,30),(1,5,5),(1,5,5),((4,2),(5,2)))
+
+    def test_kiss_setup_needs_enough_extra_overkill_to_pay_for_lost_wins(self):
+        # Moving from 55% to 60% overkill cannot pay for 5 points of wins.
+        best = advise(self.kiss)[0]
+        self.assertAlmostEqual(best.future_win,1)
+
+    def test_same_win_and_bust_odds_favor_future_overkill_over_speed(self):
+        # Blessing now can finish sooner, but spending it wastes the later stack.
+        best = advise(self.kiss)[0]
+        self.assertEqual(best.move,'Drink Left')
 
     def test_take_five_to_unlock_kiss_and_keep_blessing(self):
-        plans = advise(self.kiss)
+        # A 10-point overkill improvement pays for a 2.5-point win drop.
+        b = replace(self.kiss, femme=(15,30), cards=((1,1),(4,2),(9,2)))
+        plans = advise(b)
         best = plans[0]
         light = next(p for p in plans if p.move == 'Drink Left')
         self.assertEqual((best.own,best.bust,best.win),(5,0,0))
@@ -145,6 +236,23 @@ class TestIntoxicationSetup(unittest.TestCase):
 
 
 class TestBoldPlay(unittest.TestCase):
+    def test_triple_eight_point_deficit_is_less_than_one_strong_drink(self):
+        # Breakthrough can leave a winning 15 with no immediate bust.
+        # Bell adds a one-in-three bust for less than one forecast win point.
+        b = Board((26,30),(18,30),(3,3,15),cards=((5,1),(6,1)),rules=(2,))
+        self.assertTrue(advise(b)[0].move.startswith('Smash'))
+
+    def test_discard_protects_wins_when_neither_hand_can_overkill(self):
+        # Bell wins 15/48 forecasts, Breakthrough only 10/48.
+        d = DiscardChoice((22,30),(17,30),((5,1),(6,1)),1)
+        self.assertEqual(advise_discard(d)[0].keep,((5,1),))
+
+    def test_equal_bust_does_not_allow_losing_fifteen_win_points(self):
+        b = Board((16,20),(17,20),(1,1,15),cards=((9,1),(8,1)))
+        best = advise(b)[0]
+        self.assertTrue(best.move.startswith('Heaven or Hell'))
+        self.assertAlmostEqual(best.future_win,1)
+
     def setUp(self):
         self.board = Board((17,20), (14,20), (1,1,5), cards=((5,2),(6,2)))
 
@@ -399,7 +507,8 @@ class TestTricks(unittest.TestCase):
         self.assertLess(offer.roll.win, offer.keep.win)
         self.assertLess(offer.roll.bust, offer.keep.bust)
         self.assertGreater(offer.roll.future_win, offer.keep.future_win)
-        self.assertFalse(evaluate_offer(replace(b,change_cost=100,coins=200)).change)
+        # The 50% to 70.5% forecast improvement is worth half the balance.
+        self.assertTrue(evaluate_offer(replace(b,change_cost=100,coins=200)).change)
         self.assertTrue(offer.keep.move.startswith('Heaven or Hell'))
         self.assertEqual((offer.keep.win, offer.keep.bust), (.5,.5))
         self.assertEqual(advise(replace_glass(self.board, 1, -3))[0].move, 'Drink Center')
@@ -630,6 +739,25 @@ class TestRuleChoice(unittest.TestCase):
 
 
 class TestOffers(unittest.TestCase):
+    def test_free_roll_breaks_a_close_forecast_tie_with_lower_bust(self):
+        # Neither option wins now or overkills. Change cuts immediate bust
+        # from one in three to one in five for less than a point of wins.
+        b = Board((18,20),(9,20),(1,5,5),cards=((4,1),(1,1)),
+                  placed=False,change_cost=0)
+        self.assertTrue(evaluate_offer(b).change)
+
+    def test_free_roll_explains_an_overkill_gain_at_equal_win_odds(self):
+        b = Board((16,20),(16,20),(1,1,1),cards=((8,1),(9,1)),
+                  placed=False,change_cost=0)
+        offer = evaluate_offer(b)
+        self.assertTrue(offer.change)
+        self.assertIn('overkill',offer.reason)
+
+    def test_free_reroll_cannot_buy_a_faster_finish_at_too_high_a_cost(self):
+        b = Board((24,30),(14,30),(1,1,1),cards=((4,2),(5,2)),
+                  placed=False,change_cost=0)
+        self.assertFalse(evaluate_offer(b).change)
+
     def setUp(self):
         self.board = Board((12,15), (14,18), (5,5,5), placed=False, change_cost=0, coins=200)
 
@@ -698,6 +826,18 @@ class TestBoundary(unittest.TestCase):
         self.assertIn('Win 0%',panel['odds'])
         self.assertIn('Last Call',panel['odds'])
 
+    def test_panel_labels_tripled_overkill_as_conditional_in_each_phase(self):
+        import runpy
+        describe = runpy.run_path('coach.pyw')['describe']
+        b = Board((1,40),(22,30),(3,3,3),rules=(2,),
+                  patterns=((3,1),),draws=((1,1,1),))
+        d = DiscardChoice((4,40),(25,30),((1,1),(1,1)),1,
+                          rules=b.rules,patterns=b.patterns,draws=b.draws)
+        for state, field in ((b,'outlook'),(replace(b,placed=False),'outlook'),(d,'odds')):
+            estimate = describe(state)[field]
+            self.assertIn('if Triple stays',estimate)
+            self.assertIn('Overkill 100%',estimate)
+
     def test_last_call_panel_shows_conditional_gap_in_both_phases(self):
         import runpy
         describe = runpy.run_path('coach.pyw')['describe']
@@ -736,7 +876,9 @@ class TestBoundary(unittest.TestCase):
     def test_setup_panel_shows_target_and_held_partner(self):
         import runpy
         describe = runpy.run_path('coach.pyw')['describe']
-        b = Board((23,32),(22,30),(1,5,5),(1,5,5),((1,2),(4,2),(9,2)))
+        b = Board((23,32),(15,30),(1,5,5),(1,5,5),((1,1),(4,2),(9,2)))
+        # At the reference five-turn span, the upgrade wins the comparison.
+        b = replace(b, evidence=Evidence(depth=4))
         panel = describe(b)
         self.assertEqual(panel['move'],'Drink Center or Right')
         for fragment in ('28/32','Pukey Kiss','Blessing'):
@@ -746,6 +888,21 @@ class TestBoundary(unittest.TestCase):
         shelf = replace(b,known=(None,)*3,placed=False,change_cost=None)
         self.assertIn('28/32',describe(shelf)['setup'])
 
+    def test_free_reroll_panel_shows_the_cost_of_extra_overkill(self):
+        import runpy
+        b = Board((11,20),(18,20),(1,1,1),cards=((8,1),(5,1)),
+                  placed=False,change_cost=0)
+        panel = runpy.run_path('coach.pyw')['describe'](b)
+        self.assertEqual(panel['move'],'Change')
+        self.assertIn('7-turn est. · Overkill +12.5 pts · Win −',panel['tradeoff'])
+
+    def test_discard_panel_compares_overkill_to_best_win_forecast(self):
+        import runpy
+        d = DiscardChoice((26,40),(15,20),((9,2),(3,2),(4,2)),1,rules=(1,))
+        # Keeping Blessing buys 11 extra overkills for one lost win in 48.
+        panel = runpy.run_path('coach.pyw')['describe'](d)
+        self.assertIn('6-turn est. · Overkill +22.9 pts · Win −2.1 pts',panel['tradeoff'])
+
     def test_bold_panel_compares_a_safer_play(self):
         import runpy
         describe = runpy.run_path('coach.pyw')['describe']
@@ -753,6 +910,7 @@ class TestBoundary(unittest.TestCase):
         panel = describe(b)
         self.assertIn('Bold play',panel['tradeoff'])
         self.assertIn('Overkill now 0% → 33%',panel['tradeoff'])
+        self.assertIn('7-turn est. · Overkill +33.3 pts · Win −9.2 pts',panel['tradeoff'])
         self.assertIn('Bust 33%',panel['odds'])
         self.assertIn('Safer   Smash Left',panel['extra'])
         self.assertIn('Bust 0%',panel['extra'])
@@ -792,7 +950,7 @@ class TestBoundary(unittest.TestCase):
     def test_cool_off_panel_shows_tradeoff(self):
         import runpy
         describe = runpy.run_path('coach.pyw')['describe']
-        saved = describe(SAFE_TURN)
+        saved = describe(replace(SAFE_TURN, evidence=Evidence(depth=4)))
         self.assertIn('8/20',saved['note'])
         self.assertIn('Save Cool Off',saved['note'])
         self.assertIn('14/20',saved['extra'])
@@ -847,6 +1005,7 @@ class TestBoundary(unittest.TestCase):
         m.flag = {60000+0x780:1}.__getitem__
         m.hand = lambda: (((1,3),(2,3),(4,3),(5,1),(8,4)),0)
         m.meter = lambda offset: (10,12) if offset == 0xb0 else (14,72)
+        m.array = {m.main+0x2b8: ()}.__getitem__
         m.shelf = lambda: self.fail('Rule prompt must not read bottle values')
         panel = describe(m.poll())
         self.assertIn('RULE CHOICE', panel['phase'])
@@ -886,7 +1045,9 @@ class TestBoundary(unittest.TestCase):
         describe = runpy.run_path('coach.pyw')['describe']
         b = Board((12,15),(14,18),(5,5,5),cards=((8,1),))
         self.assertIn('Prefer Water', describe(b)['note'])
-        self.assertIn('Heaven or Hell', describe(replace(b,placed=False,change_cost=100,coins=200))['extra'])
+        shelf = replace(b,placed=False,change_cost=100,coins=200)
+        self.assertEqual(describe(shelf)['move'],'Change')
+        self.assertIn('Heaven or Hell', describe(replace(shelf,coins=99))['extra'])
         self.assertIn('Original bottles',describe(replace_glass(b,0,-3))['pool'])
         self.assertIn('redraw pool unavailable',describe(replace(b,cards=((10,1),)))['extra'])
 

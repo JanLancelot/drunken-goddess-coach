@@ -4,11 +4,15 @@ from functools import lru_cache
 from itertools import combinations_with_replacement, permutations
 from math import comb, factorial, prod
 from random import Random
+from time import monotonic
 
+from evidence import Evidence
+from planning import active, Interrupted
 from card_power import (BELL, COIN_SPEED, HALVE, NAMES, RESET_CHECK, REVEAL,
                         SMASH_CHECKS, OVERKILL_BONUS, OVERKILL_MARGIN,
-                        cool_effect, glass_gain, halved, level, resolve_drinks)
-from forecast import DEFAULT_DRAWS, DEFAULT_PATTERNS, draw_reserve, passive, projection, trim
+                        cool_effect, glass_gain, halved, level, resolve_drinks, restricted)
+from forecast import (DEFAULT_DRAWS, DEFAULT_PATTERNS, EPS, FORECAST_TIE, OVERKILL_WEIGHT,
+                      allows_trade, bottle_values, fresh_shelves, draw_reserve, passive, projection, trim)
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,7 @@ class Board:
     doping: int = 0  # Liver level already queued for the next draw
     hand_limit: int = 6
     draws: tuple = DEFAULT_DRAWS
+    evidence: Evidence | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,7 @@ class RuleChoice:
     turn: int
     blocked: int = 0
     rules: tuple = ()
+    evidence: Evidence | None = None
 
 
 SLOTS = ('Left', 'Center', 'Right')
@@ -54,7 +60,7 @@ def advise_rule(b):
     room = b.you[1] - b.you[0]
     need = b.femme[1] - b.femme[0]
     ready = [(k,r) for k,r in b.cards if level(k,r,b.you,b.rules)]
-    escape = any(k in (3,6,9) for k,_ in ready)
+    escape = not restricted(b.rules, b.cards) and any(k in (3,6,9) for k,_ in ready)
     # Only pay to avoid significant risks. Changing can give another bad rule.
     if b.rule == 9:
         after = b.rules + (9,)
@@ -86,13 +92,35 @@ def advise_rule(b):
         if b.rule not in effects:
             return 'Review rule', 'Check the proposed effect in the game.'
         avoid, effect = effects[b.rule]
+    if b.rule in (1, 2, 8, 11):
+        low, high = bottle_values(b.rules + (b.rule,))
+        effect = f'If active together, estimated bottles {low} to {high}.'
+        avoid = room <= glass_gain(low, sum(passive(k) for k,_ in b.cards if k >= 201)) and not escape
     if not avoid:
         return 'Accept', effect
-    if b.change_cost is None or (b.change_cost and b.coins is None):
+    if b.change_cost is None or b.change_cost < 0 or (b.change_cost and b.coins is None):
         return 'Check price', effect
     if b.change_cost and b.coins < b.change_cost:
         return 'Accept', effect + ' You cannot afford Change.'
-    return 'Change', effect
+    spend, reason = budget_purchase(b, emergency=room <= 5 or avoid and not escape)
+    return ('Change' if spend else 'Accept'), effect + reason
+
+
+def budget_purchase(b, emergency=False, guaranteed=False):
+    price = b.change_cost
+    if not price or b.coins is None:
+        return True, ''
+    evidence = b.evidence or Evidence()
+    reserve = max((p for p in (evidence.bottle_price, evidence.rule_price)
+                   if p is not None), default=price)
+    income = evidence.income
+    note = f' Observed income averages {income:.1f} coins per turn.' if income is not None else ''
+    if b.coins - price + (income or 0) >= reserve:
+        return True, f' Leaves a projected {reserve}-coin reserve for bottles or rules.' + note
+    if guaranteed or emergency:
+        why = 'secure the win' if guaranteed else 'escape likely defeat'
+        return True, f' Use the reserve to {why}.' + note
+    return False, f' Save toward a {reserve}-coin reserve for a future bottle or rule change.' + note
 
 
 def layouts(board):
@@ -156,7 +184,7 @@ def project_with_setup(board, current, cap, need, cards, limit, draw_count, samp
     rules = board.rules
     args = (current, cap, need, cards, limit, board.draws, board.patterns,
             draw_count, samples, rules)
-    future = projection(*args, femme_cap=board.femme[1])
+    future = projection(*args, femme_cap=board.femme[1], evidence=board.evidence)
     if current <= board.you[0] or current >= cap:
         return future, 0, None
     best, setup = 0, None
@@ -166,7 +194,7 @@ def project_with_setup(board, current, cap, need, cards, limit, draw_count, samp
         new = level(key, rank, (current,cap), rules)
         if new <= old:
             continue
-        frozen = projection(*args, freeze=(key,old), femme_cap=board.femme[1])
+        frozen = projection(*args, freeze=(key,old), femme_cap=board.femme[1], evidence=board.evidence)
         gain = future.first_value - frozen.first_value
         if gain > best:
             # Suggest a compatible held card only when the hand fits
@@ -200,6 +228,7 @@ class Plan:
     overkill: float = 0
     future_overkill: float = 0
     sampled: bool = False
+    aim: int | None = None
     steps: float = 0
     next_finish: float = 0  # Next deal only, including .4 extra for an overkill
     setups: tuple = ()  # (threshold crossed, probability-weighted bonus)
@@ -217,9 +246,9 @@ class Plan:
         return self.win == 1 and not self.sampled
 
 
-def urgency(room, need):
-    """How far behind are we in the meter race? One strong drink is five."""
-    return max(0, min(1, .5 + (need - room) / 10))
+def urgency(room, need, strong):
+    """Reach maximum pressure when trailing by a full strong drink."""
+    return max(0, min(1, .5 + (need - room) / (2 * strong)))
 
 
 def priority(plan, include_setup=True):
@@ -232,11 +261,22 @@ def priority(plan, include_setup=True):
             plan.foe if plan.forced else 0)
 
 
+def safety_breaks_tie(safer, play):
+    uncertain = (play.sampled or safer.sampled or
+                 min(play.win + play.bust, safer.win + safer.bust) < 1 - EPS)
+    return (uncertain and safer.bust < play.bust - EPS and
+            abs(safer.future_win - play.future_win) <= FORECAST_TIE + EPS and
+            abs(safer.future_overkill - play.future_overkill) <= EPS and
+            safer.win >= play.win - EPS)
+
+
 def worth_risk(play, safer):
     """Require a payoff for additional bust risk, even when trailing."""
     risk = play.bust - safer.bust
     if risk <= 1e-8:
         return True
+    if safety_breaks_tie(safer, play):
+        return False
     # Reject major sacrifices to projected win odds. Small sample changes
     # alone should not justify large risks. Give overkill partial credit.
     now = play.win - safer.win + .4 * (play.overkill - safer.overkill)
@@ -254,16 +294,30 @@ def improves_setup(play, baseline):
     return later >= -.10 - 1e-8 and projected >= -.05 - 1e-8 and max(early, projected) > 1e-8
 
 
+def eligible(play, reference):
+    if reference.forced or play.forced:
+        return play.forced
+    return allows_trade(reference.future_win - play.future_win,
+                        play.future_overkill - reference.future_overkill,
+                        safety_breaks_tie(play, reference))
+
+
+def best_win(plans):
+    return max(plans, key=lambda p: (round(p.future_win,10), p.future_overkill, -p.bust))
+
+
 def rank_plans(options):
     ranked = sorted(options, key=priority, reverse=True)
+    reference = best_win(ranked)
     # Follow the same risk rules with or without the threshold preference.
     def viable(plan):
-        return not plan.bust or all(worth_risk(plan, other) for other in ranked)
+        return eligible(plan, reference) and (
+            not plan.bust or all(worth_risk(plan, other) for other in ranked))
 
-    best = next(p for p in ranked if viable(p))
+    best = next((p for p in ranked if viable(p)), reference)
     if best.setups:
         ordinary = sorted(ranked, key=lambda p: priority(p, False), reverse=True)
-        baseline = next(p for p in ordinary if viable(p))
+        baseline = next((p for p in ordinary if viable(p)), reference)
         if best is not baseline and not improves_setup(best, baseline):
             best = next(p for p in ranked if p is baseline or
                         (improves_setup(p, baseline) and viable(p)))
@@ -277,7 +331,7 @@ def blend(title, note, branches, cost=0, steps=1):
     weight = sum(w for w, _ in branches)
     def avg(attr):
         return sum(w * getattr(p, attr) for w, p in branches) / weight
-    setups = Counter()
+    setups: dict[Setup, float] = defaultdict(float)
     for w, plan in branches:
         if w:
             for setup, bonus in plan.setups:
@@ -293,34 +347,39 @@ def blend(title, note, branches, cost=0, steps=1):
 def advise(board):
     # The turn search uses the same public information on the shelf and
     # immediately after the shuffle. Only evaluate_offer uses the price.
-    return _advise(replace(board, placed=True, turn=1, coins=None, change_cost=None))
+    board = replace(board, placed=True, turn=1, coins=None, change_cost=None)
+    budget = active.get()
+    proofs = ()
+    if budget and len(board.cards) >= 3:
+        # Look for certain finishes before spending time on projected draws
+        # and randomized redraws. Only complete winning policies are retained.
+        cutoff = monotonic() + max(0, budget.deadline - monotonic()) * .25
+        proofs = tuple(p for p in _advise(board, cutoff) if p.forced)
+    plans = _advise(board)
+    if proofs and priority(proofs[0]) > priority(plans[0]):
+        return rank_plans(proofs + plans)
+    return plans
 
 
-@lru_cache(maxsize=32)
-def _advise(board):
+def _advise(board, proof_deadline=None):
     if len(board.pool) != 3 or not layouts(board):
         raise ValueError('Pool changed • wait for the new bottles')
-    penalty = sum(passive(k) for k,_ in board.cards)
+    penalty = board.evidence.modifier() if board.evidence else sum(passive(k) for k,_ in board.cards)
     limit = max(0, board.hand_limit - board.blocked)
     draw_ranks = {k:r for k,r,_ in board.draws}
     check_rank = dict(board.cards).get(1, draw_ranks.get(1,1))
     f, fc = board.femme
     y, yc = board.you
     need = fc - f + (OVERKILL_MARGIN if 14 in board.rules else 0)
-    pressure = urgency(yc - y, need)
+    _, strong = bottle_values(board.rules)
+    pressure = urgency(yc - y, need, strong)
     # Score actual outcomes before averaging. A possible quick finish is
     # worth more when the alternative is running out of room next turn.
     win_value = 120 + 35 * pressure
     bust_cost = 115 - 45 * pressure
-    # A large redraw nested under every possible reveal would multiply
-    # dozens of simulated hands by the whole setup tree.
-    active = sum(k in NAMES for k,_ in board.cards)
-    large_reset = bool(board.reset_pool and active and
-                       comb(len(board.reset_pool)+active-2, active-1) > 55)
-
     @lru_cache(None)
     def outcome(own, foe, cool, transfer=0):
-        relief, loss = cool_effect(y, cool)
+        relief, loss, count = cool
         cap, gap = resolve_drinks(yc-loss, own, fc-f, fc, foe, transfer, board.rules)
         own = max(-y, own)
         foe = fc - f - gap
@@ -341,7 +400,7 @@ def _advise(board):
             intake = own + relief
             gain = relief - loss
             room_without = room - gain
-            protection = min(gain, max(0, 6 + penalty - room_without))
+            protection = min(gain, max(0, 1 + glass_gain(strong, penalty) - room_without))
             progress = max(0, foe) / max(1, need)
             score = (42 * foe / fc + 12 * pressure * progress
                      - 48 * (intake-protection) / yc - 2 * (yc - loss - cap)
@@ -351,13 +410,13 @@ def _advise(board):
 
     @lru_cache(None)
     def finishes(rows, boosts, cool, mode, action_level):
-        relief, _ = cool_effect(y, cool)
+        relief, _, count = cool
         options = []
-        prefix = ['Cool Off'] if cool else []
+        prefix = ['Cool Off'] * count
         for i in range(3):
             rest = [j for j in range(3) if j != i]
             spot = SLOTS[i]
-            cost = 1.2 if cool else 0
+            cost = 1.2 * count
             if mode == 'Double-Fist':
                 action = 'Double-Fist ' + ' + '.join(SLOTS[j] for j in rest)
                 chance = HALVE[action_level]
@@ -401,19 +460,19 @@ def _advise(board):
             title = ' → '.join(prefix+[action])
             # Preserve the joint outcomes. Evaluating just the mean would
             # miss lethal branches and card thresholds crossed by one drink.
-            ongoing = Counter()
+            ongoing: dict[tuple, float] = defaultdict(float)
             for weight, result in branches:
                 if weight and not result.bust and not result.win:
                     ongoing[(y+result.own,result.next_cap,fc-f-result.foe)] += weight
             mass = sum(w for w,_ in branches)
-            options.append((blend(title, note, branches, cost, steps=1+bool(cool)),
+            options.append((blend(title, note, branches, cost, steps=1+count),
                             tuple((w/mass, pos) for pos,w in ongoing.items())))
         return tuple(options)
 
     @lru_cache(None)
     def continuation(positions, kept, draw_count, bonus_check, samples):
         score = wins = overkills = busts = overflow = room_total = need_total = next_finish = 0
-        setups = Counter()
+        setups: dict[Setup, float] = defaultdict(float)
         for probability, (current, cap, need) in positions:
             for chance, count in ((1-bonus_check, 0), (bonus_check, 1)):
                 if not chance:
@@ -438,21 +497,49 @@ def _advise(board):
                 need_total += weight * future.need
         return score,wins,busts,overflow,room_total,need_total,overkills,next_finish,tuple(setups.items())
 
+    budget = active.get()
+    root: list[Plan] = []
+    visiting: set[Board] = set()
+
     @lru_cache(None)
-    def search(state, checks_left, can_flip, can_reset, fixed_from=None):
+    def search(state, after_reset=False, fixed_from=None):
+        if budget and state is not board:
+            if proof_deadline and monotonic() >= proof_deadline:
+                raise Interrupted
+            budget.check()
+        if state in visiting:
+            return explore(state, after_reset, fixed_from, allow_reset=False)
+        visiting.add(state)
+        try:
+            return explore(state, after_reset, fixed_from)
+        finally:
+            visiting.remove(state)
+
+    def explore(state, after_reset, fixed_from, allow_reset=True):
         rows = layouts(state)
         cards = state.cards
         ranks = dict(cards)
+        unavailable = restricted(board.rules, cards)
         def usable(key, meter=board.you):
+            if unavailable:
+                return 0
             return level(key, ranks.get(key, 0), meter, board.rules)
-        options = []
+        options = root if state is board else []
         cool_rank = usable(3)
         liver = state.doping or usable(7)
-        for cool in ((0, cool_rank) if cool_rank else (0,)):
-            relief, loss = cool_effect(y, cool)
+        relief = loss = 0
+        for count in range(1 + sum(k == 3 for k,_ in cards)):
+            if count:
+                lv = usable(3, (y-relief, yc-loss))
+                if not lv:
+                    break
+                drop, shrink = cool_effect(y-relief, lv)
+                relief += drop
+                loss += shrink
+            cool = relief, loss, count
             cap = yc - loss
             if cap <= y-relief:
-                continue
+                break
             meter = (y-relief, cap)
             for key in (0, 2, 5, 6, 9):
                 if key and not usable(key, meter):
@@ -464,18 +551,22 @@ def _advise(board):
                 drinks = 2 if key == 2 else 0 if key in (6, 9) else 1
                 # After a redraw reduce the number of paths per hand to bound
                 # the product of many redraws and many future deals.
-                samples = (80 if cool_rank else 20) if can_reset else 6
+                samples = (80 if cool_rank else 20) if not after_reset else 6
+                if budget and budget.preliminary:
+                    samples = min(samples, 6)
                 for plan, positions in plans:
-                    if not positions:
+                    if proof_deadline or not positions:
                         options.append(replace(plan, future_win=plan.win, future_bust=plan.bust,
                                                future_overkill=plan.overkill))
                         continue
+                    if budget and options:
+                        budget.check()
                     remaining = list(cards)
-                    for spent in (key, 3 if cool else 0):
+                    for spent in (key,) + (3,)*count:
                         if spent:
                             remaining.remove((spent,ranks[spent]))
                     draws = drinks
-                    bonus = 0
+                    bonus = 0.0
                     if key == 9:
                         remaining = [(1,check_rank)] * (usable(9,meter)-1)
                     elif key == 6:
@@ -510,8 +601,8 @@ def _advise(board):
             remaining.remove((key, ranks[key]))
             return replace(state, cards=tuple(remaining))
 
-        def best(next_state, checks=checks_left, flip=can_flip, reset=can_reset):
-            return search(next_state, checks, flip, reset)[0]
+        def best(next_state):
+            return search(next_state, after_reset)[0]
 
         def targets(indices):
             # Swapping identical public slots leaves the search unchanged.
@@ -538,11 +629,11 @@ def _advise(board):
                     value = rows[0][i]
                     if amount(value, factor) == amount(value, state.boosts[i]):
                         continue
-                    follow = search(boosted, 0, False, can_reset, i)[0]
+                    follow = search(boosted, after_reset, i)[0]
                     options.append(replace(follow, move=title+' → '+follow.move, steps=follow.steps+1,
                                            score=follow.score-1.6, cost=follow.cost+1.6))
                 elif fixed_from is None:
-                    branches = []
+                    branches: list[tuple[float, Plan]] = []
                     hints = []
                     for value, weight in sorted(values.items()):
                         follow = best(replace(boosted, known=changed(state.known, i, value)))
@@ -550,38 +641,45 @@ def _advise(board):
                         hints.append(f'{amount(value, factor)} → {follow.move}')
                     options.append(blend(title, 'After reveal\n'+'\n'.join(hints), branches, 1.6))
 
-        if checks_left and usable(1) and len(set(rows)) > 1:
+        if fixed_from is None and usable(1) and len(set(rows)) > 1:
             bonus = REVEAL[usable(1)]
             after = spend(1)
             hidden = [i for i,v in enumerate(state.known) if v is None]
             for i in targets(hidden):
                 others = [j for j in hidden if j != i]
-                groups = defaultdict(float)
+                groups: dict[tuple, float] = defaultdict(float)
                 for row in rows:
                     shown = changed(state.known, i, row[i])
                     groups[shown] += 1-bonus if others else 1
                     for j in others:
                         groups[changed(shown, j, row[j])] += bonus/len(others)
-                branches = [(w, best(replace(after, known=k), checks=checks_left-1))
+                branches = [(w, best(replace(after, known=k)))
                             for k,w in groups.items() if w]
                 note = 'Recheck the advice after the reveal.'
                 options.append(blend('Check '+SLOTS[i], note, branches, .8))
 
-        if can_flip and usable(8):
+        if not proof_deadline and fixed_from is None and usable(8):
             after = spend(8)
             speed = COIN_SPEED[usable(8)]
             for i in targets(range(3)):
-                branches = [(1, best(replace_glass(after, i, value), flip=False))
+                branches = [(1, best(replace_glass(after, i, value)))
                             for value in (-3, 9)]
                 water, hell = (priority(p) for _,p in branches)
                 difference = (water > hell) - (water < hell)
                 preferred = ('Both results tie.' if abs(difference) < 1e-7 else
                              'Prefer Water (−3).' if difference > 0 else 'Prefer Hellspirytus (+9).')
                 timing = ' Aim early in the cycle.' if difference > 0 else ' Aim mid-cycle.' if difference < 0 else ''
-                note = f'{preferred}{timing} Coin speed {speed}%. Modeled at 50/50. Recheck after the flip.'
-                options.append(blend('Heaven or Hell → '+SLOTS[i], note, branches, 1.6))
+                aim = -3 if difference > 0 else 9 if difference < 0 else None
+                n, chance = board.evidence.chance(speed, aim) if board.evidence and aim else (0,.5)
+                model = 'Modeled at 50/50'
+                if n >= 20:
+                    model = f'{chance:.1%} personal estimate from {n} attempts'
+                    p = chance if aim == -3 else 1-chance
+                    branches = [(p, branches[0][1]), (1-p, branches[1][1])]
+                note = f'{preferred}{timing} Coin speed {speed}%. {model}. Recheck after the flip.'
+                options.append(replace(blend('Heaven or Hell → '+SLOTS[i], note, branches, 1.6), aim=aim))
 
-        if can_reset and usable(10) and (state is board or not large_reset):
+        if not proof_deadline and allow_reset and usable(10):
             remaining = spend(10).cards
             passive = tuple(card for card in remaining if card[0] not in NAMES)
             count = len(remaining)-len(passive)
@@ -594,18 +692,28 @@ def _advise(board):
                     for chance, extra in ((1-bonus, ()), (bonus, (check,))):
                         if chance:
                             new = replace(state, cards=tuple(sorted(passive+hand+extra)))
-                            branches.append((weight*chance, best(new, reset=False)))
+                            # A bonus Check can restore hand size. Avoid
+                            # cycling through a redraw of the same hand.
+                            if len(new.cards) > limit:
+                                new = replace(new, cards=trim(new.cards, limit, yc-y, need, y))
+                            branches.append((weight*chance, search(new, True)[0]))
             if branches:
                 redraw = (f'Redraw {count} other active ' + ('card. ' if count == 1 else 'cards. ')
                           if count else '')
                 note = redraw + f'Bonus Check chance {bonus:.0%}. Recheck the new hand.'
                 redrawn = blend('Resetting Shot', note, branches, 1.5)
                 sampled = bool(count and comb(len(pool)+count-1, count) > 55)
-                options.append(replace(redrawn, sampled=sampled))
+                options.append(replace(redrawn, sampled=sampled or redrawn.sampled))
         return rank_plans(options)
 
     try:
-        return search(board, 2, True, True)
+        return search(board)
+    except Interrupted:
+        # Only root options with every public branch evaluated made it
+        # into this list. Never average a partial set of reveal results.
+        if not root:
+            raise
+        return rank_plans(root)
     finally:
         search.cache_clear()
         finishes.cache_clear()
@@ -614,6 +722,7 @@ def _advise(board):
 
 
 STANDARD_PATTERNS = DEFAULT_PATTERNS
+PAID_GAIN = .05
 
 
 @dataclass(frozen=True)
@@ -621,31 +730,37 @@ class Offer:
     change: bool
     reason: str
     keep: Plan
-    roll: Plan
+    roll: Plan | None
 
 
-@lru_cache(maxsize=64)
 def reroll_average(base):
     """Optimize separately after seeing each new shelf, before any reveals."""
-    scale = (2 if 1 in base.rules else 1) * (3 if 2 in base.rules else 1)
-    weak, strong = (-3, 9) if 11 in base.rules else (1, 5)
-    if 8 in base.rules:
-        weak = strong
     branches = []
+    estimated = False
     for count, weight in base.patterns or STANDARD_PATTERNS:
         if not weight:
             continue
-        pool = (weak * scale,) * (3-count) + (strong * scale,) * count
-        branches.append((weight, advise(replace(base, pool=pool))[0]))
-    return blend('Change', '', branches)
+        shelves = fresh_shelves(base.rules, count, base.evidence)
+        total = sum(n for _,n in shelves)
+        estimated |= bool(base.evidence and base.evidence.samples(base.rules, count))
+        for pool, n in shelves:
+            budget = active.get()
+            if budget:
+                budget.check()
+            branches.append((weight*n/total, advise(replace(base, pool=pool))[0]))
+    roll = blend('Change', '', branches)
+    return replace(roll, sampled=True) if estimated else roll
 
 
 def evaluate_offer(board):
     if board.placed or any(v is not None for v in board.known):
         raise ValueError('Change is only available before the shuffle')
     keep = advise(board)[0]
-    roll = reroll_average(replace(board, pool=(), change_cost=None, coins=None,
-                                  turn=1, boosts=(1,1,1)))
+    try:
+        roll = reroll_average(replace(board, pool=(), change_cost=None, coins=None,
+                                      turn=1, boosts=(1,1,1)))
+    except Interrupted:
+        return Offer(False, 'Reroll comparison incomplete. Hold your coins.', keep, None)
     price = board.change_cost
     change = False
     if keep.forced and not (roll.forced and roll.overkill > keep.overkill):
@@ -655,23 +770,41 @@ def evaluate_offer(board):
         reason = 'Change price unavailable. Keep to avoid an unknown cost.'
     elif price and (board.coins is None or board.coins < price):
         reason = 'Balance unavailable.' if board.coins is None else 'Not enough coins to Change.'
+    elif not eligible(roll, keep):
+        reason = ('Keeping gives better overkill odds at the same estimated win chance.'
+                  if abs(keep.future_win - roll.future_win) <= EPS else
+                  'The reroll gives up too much estimated win chance.')
+    elif roll.forced and not keep.forced:
+        change = True
+        reason = 'Every modeled reroll gives a winning play.'
+    elif price:
+        wins = roll.future_win - keep.future_win
+        overkills = roll.future_overkill - keep.future_overkill
+        if wins >= PAID_GAIN - EPS:
+            change = True
+            reason = 'The estimated win gain is worth the coins.'
+        elif wins + OVERKILL_WEIGHT * overkills >= PAID_GAIN - EPS:
+            change = True
+            reason = 'The estimated overkill gain is worth the coins.'
+        else:
+            reason = 'The estimated gain is too small to spend coins.'
     else:
-        # Require a bigger advantage for expensive rolls or a low balance.
-        # This is a preference in heuristic score units, not a game rule.
-        margin = 0 if not price else 2 + .2*price + 10*price/board.coins
         gain = (OVERKILL_BONUS * (roll.overkill - keep.overkill)
                 if keep.forced else roll.score - keep.score)
         # A setup bonus alone must also beat the alternative on the shelf.
         base_gain = gain - roll.setup_bonus + keep.setup_bonus
-        if gain > margin >= base_gain and not improves_setup(roll, keep):
+        if gain > 0 >= base_gain and not improves_setup(roll, keep):
             gain = base_gain
-        if not price and roll.forced and not keep.forced:
+        if safety_breaks_tie(roll, keep):
             change = True
-            reason = 'Every modeled reroll gives a winning play.'
+            reason = 'Similar forecasts. A free reroll lowers immediate bust risk.'
+        elif not eligible(keep, roll):
+            change = True
+            reason = ('A reroll improves overkill odds at the same estimated win chance.'
+                      if abs(keep.future_win - roll.future_win) <= EPS else
+                      'Keeping gives up too much estimated win chance.')
         elif gain <= 1e-7:
             reason = 'Keeping is at least as good on average.'
-        elif gain <= margin:
-            reason = 'The expected gain is too small for the price.'
         elif not worth_risk(roll, keep):
             reason = 'The payoff is too small for the added bust risk.'
         else:
@@ -684,4 +817,8 @@ def evaluate_offer(board):
                 reason = 'A reroll improves your estimated win chance.'
             else:
                 reason = 'A reroll gives a better average turn.'
-    return Offer(change, reason, keep, roll)
+    if change and price:
+        change, rationale = budget_purchase(
+            board, emergency=keep.future_bust >= .5 or keep.bust >= .5, guaranteed=roll.forced)
+        reason = (reason if change else '') + rationale
+    return Offer(change, reason.strip(), keep, roll)
